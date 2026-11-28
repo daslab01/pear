@@ -38,7 +38,7 @@ jobs:
           r-version: "4.5"
           use-public-rspm: true
       - name: Cache R library
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.R_LIBS_USER }}
           key: rlib-engine-${{ runner.os }}-${{ hashFiles('.github/workflows/tests.yml') }}
@@ -60,7 +60,7 @@ jobs:
           r-version: "4.5"
           use-public-rspm: true
       - name: Cache R library (incl. AutoSpectral)
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.R_LIBS_USER }}
           key: rlib-autospectral-${{ runner.os }}-${{ hashFiles('.github/workflows/tests.yml') }}
