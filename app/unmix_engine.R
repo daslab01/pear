@@ -98,6 +98,9 @@ earlier_recording <- function(rel) {
 draft_control_file <- function(controls_dir, out_dir) {
   dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
   asp <- get.autospectral.param("aurora", figures = FALSE)
+  # a fresh guess each click: AutoSpectral writes fcs_control_file_1.csv etc. beside an existing one, which would
+  # otherwise leave the old table showing
+  unlink(list.files(out_dir, "^fcs_control_file(_[0-9]+)?\\.csv$", full.names = TRUE))
   create.control.file(controls_dir, asp, output.dir = out_dir)
   file.path(out_dir, "fcs_control_file.csv")
 }

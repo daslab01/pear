@@ -17,10 +17,67 @@ let rscriptCandidates = [
     "/usr/local/bin/Rscript",                                   // Homebrew, Intel / CRAN symlink
 ]
 let safePath = "/usr/bin:/bin:/usr/sbin:/sbin:/Library/Frameworks/R.framework/Resources/bin:/opt/homebrew/bin:/usr/local/bin"
+let maxDroppedPaths = 20
+
+// A WKWebView that takes file/folder drops itself instead of letting WebKit load (navigate to) the
+// dropped file. Only the dropped paths and the drop point are handed on; the files are never opened
+// or read here. Other drags (text, in-page drags) go to WebKit as usual.
+final class DropWebView: WKWebView {
+    /// Called with absolute POSIX paths and the drop point in CSS px from the viewport's top-left.
+    var onFileDrop: (([String], Double, Double) -> Void)?
+    private var handlingFileDrag = false
+
+    override init(frame: CGRect, configuration: WKWebViewConfiguration) {
+        super.init(frame: frame, configuration: configuration)
+        registerForDraggedTypes([.fileURL])
+    }
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    private func fileURLs(_ info: NSDraggingInfo) -> [URL] {
+        let opts: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
+        let urls = info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: opts) as? [URL] ?? []
+        return urls.filter { $0.isFileURL }
+    }
+
+    // A file drag is one from outside this view whose pasteboard holds file URLs.
+    private func isFileDrag(_ info: NSDraggingInfo) -> Bool {
+        if let src = info.draggingSource as? NSView, src === self || src.isDescendant(of: self) { return false }
+        return !fileURLs(info).isEmpty
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        handlingFileDrag = isFileDrag(sender)
+        return handlingFileDrag ? .copy : super.draggingEntered(sender)
+    }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        handlingFileDrag ? .copy : super.draggingUpdated(sender)
+    }
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        if handlingFileDrag { handlingFileDrag = false } else { super.draggingExited(sender) }
+    }
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        handlingFileDrag ? true : super.prepareForDragOperation(sender)
+    }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard handlingFileDrag else { return super.performDragOperation(sender) }
+        let paths = fileURLs(sender).prefix(maxDroppedPaths).map { $0.standardizedFileURL.path }.filter { $0.hasPrefix("/") }
+        guard !paths.isEmpty else { return false }
+        let p = convert(sender.draggingLocation, from: nil)
+        let xPt = p.x - bounds.minX
+        let yPt = isFlipped ? p.y - bounds.minY : bounds.maxY - p.y
+        var scale = Double(pageZoom) * Double(magnification)
+        if !scale.isFinite || scale <= 0 { scale = 1 }
+        onFileDrop?(Array(paths), Double(xPt) / scale, Double(yPt) / scale)
+        return true
+    }
+    override func concludeDragOperation(_ sender: NSDraggingInfo?) {
+        if handlingFileDrag { handlingFileDrag = false } else { super.concludeDragOperation(sender) }
+    }
+}
 
 final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate {
     var window: NSWindow!
-    var web: WKWebView!
+    var web: DropWebView!
     var rProcess: Process?
     var appURL: URL?
     var log = ""
@@ -35,9 +92,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         buildMenu()
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = .nonPersistent()          // nothing cached between runs
-        web = WKWebView(frame: .zero, configuration: cfg)
+        web = DropWebView(frame: .zero, configuration: cfg)
         web.navigationDelegate = self
         web.uiDelegate = self
+        web.onFileDrop = { [weak self] paths, x, y in self?.deliverDrop(paths: paths, x: x, y: y) }
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1400, height: 900),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.title = appName
@@ -75,6 +133,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = safePath
         env["LANG"] = env["LANG"] ?? "en_GB.UTF-8"
+        env["LC_CTYPE"] = "en_US.UTF-8"   // Pear's text is UTF-8 whatever the Mac's region settings
+        env["PEAR_VERSION"] = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
         env["LC_ALL"] = nil
         p.environment = env
         p.currentDirectoryURL = supportDir
@@ -152,6 +212,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         guard let data = try? JSONSerialization.data(withJSONObject: [String(log.suffix(20_000))]),
               let arr = String(data: data, encoding: .utf8) else { return }
         web.evaluateJavaScript("window.setLog && window.setLog(\(arr)[0])", completionHandler: nil)
+    }
+
+    // Dropped files/folders: hand the paths to the app page only (passed as data, never spliced into code).
+    func deliverDrop(paths: [String], x: Double, y: Double) {
+        guard appURL != nil, let cur = web.url, isAppURL(cur) else { return }
+        web.callAsyncJavaScript("if (window.pearDrop) window.pearDrop(paths, x, y);",
+                                arguments: ["paths": paths, "x": x, "y": y],
+                                in: nil, in: .page, completionHandler: nil)
     }
 
     // MARK: navigation policy

@@ -53,11 +53,12 @@ test_that("gate_server: the gating-strategy figure is made on the first Figures 
   testServer(gate_server, {
     session$setInputs(g_dir = d, g_load = 1)
     expect_false("layout" %in% STEPS)
-    session$setInputs(main_tab = "Figures"); expect_length(g$st$figs, 0)   # no tree yet: nothing made
+    session$setInputs(main_tab = FIG_TAB); expect_length(g$st$figs, 0)   # no tree yet: nothing made
     st <- g$st; st$tree <- truth_tree(); st$geom <- truth_geom(); st$gates <- truth_gates(); g$st <- st
-    session$setInputs(main_tab = "2. Gate"); session$setInputs(main_tab = "Figures")
+    session$setInputs(main_tab = "2. Gate"); session$setInputs(main_tab = FIG_TAB)
     expect_length(g$st$figs, 1); F <- g$st$figs[[1]]
     expect_identical(F$name, GS_NAME); expect_identical(F$auto, "strategy"); expect_identical(g$fname, GS_NAME); expect_true(g$st$gs_made)
+    expect_identical(F$orient, "portrait"); expect_identical(FIG_PAGES[[F$orient]], c(210, 297))   # A4 portrait by default
     pl <- Filter(function(p) p$kind == "plot", F$panels)
     expect_identical(vapply(pl, `[[`, "", "pop"), c("All events", "Cells", "Singlets", "Live", "T"))
     expect_identical(vapply(pl, `[[`, "", "xa")[3:5], c("Viability", "CD3", "CD3"))
@@ -78,7 +79,7 @@ test_that("gate_server: the gating-strategy figure is made on the first Figures 
     out <- strat_out(d, g$st); expect_true(file.exists(file.path(out, "Gating_strategy.pdf"))); expect_true(file.exists(file.path(out, "Gating_strategy.png")))
     # deleted: not made again on the next visit; the button makes it again
     session$setInputs(fig_rm = 1, fig_rmok = 1); expect_length(g$st$figs, 0)
-    session$setInputs(main_tab = "2. Gate"); session$setInputs(main_tab = "Figures"); expect_length(g$st$figs, 0)
+    session$setInputs(main_tab = "2. Gate"); session$setInputs(main_tab = FIG_TAB); expect_length(g$st$figs, 0)
     session$setInputs(fig_gsbuild = 1); expect_identical(g$st$figs[[1]]$auto, "strategy")
     save_st()
   })

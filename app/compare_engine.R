@@ -1,4 +1,4 @@
-# SpectroFlo vs AutoSpectral, cell by cell. Used by app.R (tab "3. Compare with SpectroFlo"); no Shiny in here.
+# SpectroFlo vs AutoSpectral, cell by cell. Used by app.R (More > Compare with SpectroFlo); no Shiny in here.
 #
 # SpectroFlo exports Raw/ and Unmixed/ for the same acquisitions and this app unmixes Raw/. Every version keeps the
 # events in acquisition order, so each cell can be compared with itself: same FSC-A, same row.

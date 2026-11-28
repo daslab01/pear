@@ -2,6 +2,8 @@
 # Installs anything missing into <support_dir>/library (never touches the system R library), then serves the app.
 # The Swift wrapper watches stdout for "Listening on http://..." and opens that URL in its window.
 if (getRversion() < "4.4.0") stop("This app needs R 4.4.0 or newer (older R can run code hidden in .rds files, CVE-2024-27322). Install the current R from cran.r-project.org.")
+# Pear's files are UTF-8 (×, …, —): make sure R reads and shows them so, whatever locale the Mac passes in
+if (!isTRUE(l10n_info()[["UTF-8"]])) invisible(Sys.setlocale("LC_CTYPE", "en_US.UTF-8"))
 a <- commandArgs(TRUE); app_dir <- a[1]; home <- a[2]
 lib <- file.path(home, "library")
 for (d in c(lib, file.path(home, c("templates", "plugins", "gain_profiles")))) dir.create(d, recursive = TRUE, showWarnings = FALSE)

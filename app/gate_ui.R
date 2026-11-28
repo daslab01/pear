@@ -1,4 +1,5 @@
-# Tab "2. Gate": UI + server. Engine functions in gate_engine.R. State saved to <dir>/_gating/state.rds on every change.
+# Tab "2. Gate": UI + server. Engine functions in gate_engine.R. State saved on every change to <dir>/_gating/state.rds and
+# <dir>/Pear workspace.json (write_workspace).
 STEPS <- c("Cofactors" = "cof", "Debris (FSC-A / SSC-A)" = "debris", "Singlets (FSC-A / FSC-H)" = "singlet",
            "Live (LIVE/DEAD)" = "live", "N×N unmixing check" = "nxn", "Gating tree" = "tree", "Review all files" = "review", "Run" = "run")
 # (the former Layout step is replaced by the Figures tab's gating-strategy figure; st$layout of old state.rds files is kept, not shown)
@@ -166,15 +167,43 @@ HIER_CSS <- "
 #g_hier .g-drop { outline: 2px solid #e83e8c; }
 "
 
+# Folder boxes. data-drop-input = the text input a folder dropped there fills in (pearDrop, called by the macOS window
+# with the dropped paths and the drop point); drop_box draws it as a dashed drop zone, folder_row as an ordinary row.
+folder_row <- function(id, label, btn) div(style = "display:flex;gap:6px", `data-drop-input` = id,
+  textInput(id, label, width = "100%"), actionButton(btn, "Browse…", style = if (is.null(label)) NULL else "margin-top:25px"))
+drop_box <- function(id, label, btn, hint = NULL) div(class = "drop-zone", `data-drop-input` = id,
+  div(strong(label), span(class = "drop-hint", " — drag it here, or Browse…")),
+  div(style = "display:flex;flex-wrap:wrap;gap:0 6px", div(style = "flex:1 1 150px", textInput(id, NULL, width = "100%")), actionButton(btn, "Browse…", style = "margin-bottom:6px")),
+  if (length(hint)) div(class = "drop-hint", hint))
+DROP_HEAD <- tags$head(tags$style(HTML("
+  .drop-zone { border: 2px dashed #9aa9bb; border-radius: 8px; padding: 8px 10px 2px; margin-bottom: 10px; background: #f7f9fc; }
+  .drop-zone .form-group { margin-bottom: 6px; } .drop-hint { color: #667; font-size: 12px; font-weight: normal; margin-bottom: 6px; }
+  .drop-zone.drop-over { border-color: #2c7be5; background: #eaf2fd; }")),
+  tags$script(HTML("
+  // macOS window: files / folders dropped on it -> pearDrop(absolute paths, x, y in CSS px of the viewport)
+  window.pearDrop = function(paths, x, y) {
+    document.querySelectorAll('.drop-over').forEach(function(z) { z.classList.remove('drop-over'); });
+    var el = document.elementFromPoint(x, y), z = el && el.closest('[data-drop-input]');
+    if (!window.Shiny || !Shiny.setInputValue || !paths || !paths.length) return false;
+    Shiny.setInputValue('pear_drop', {id: z ? z.getAttribute('data-drop-input') : '', path: String(paths[0])}, {priority: 'event'});
+    return !!z;
+  };
+  ['dragenter', 'dragover'].forEach(function(t) { document.addEventListener(t, function(e) {
+    var z = e.target.closest && e.target.closest('.drop-zone');
+    document.querySelectorAll('.drop-over').forEach(function(d) { if (d !== z) d.classList.remove('drop-over'); }); if (z) z.classList.add('drop-over'); }); });
+  ['dragleave', 'drop'].forEach(function(t) { document.addEventListener(t, function(e) { if (t === 'drop' || !e.relatedTarget)
+    document.querySelectorAll('.drop-over').forEach(function(d) { d.classList.remove('drop-over'); }); }); });")))
+# a dropped path (text from the window, treated as untrusted): the folder itself, or the folder holding a dropped file
+drop_dir <- function(p) { if (!is.character(p) || length(p) != 1 || is.na(p) || !nzchar(p) || nchar(p) > 4096 || grepl("[\x01-\x1f]", p)) return(NULL)
+  p <- sub("(.)/+$", "\\1", p); if (!dir.exists(p) && file.exists(p)) dirname(p) else p }
+
 gate_ui <- function() sidebarLayout(
   sidebarPanel(width = 3, tags$style(PIPE_CSS), tags$script(HTML(CMP_JS)), tags$style(HIER_CSS), tags$script(HTML(HIER_JS)),
-    div(style = "display:flex;gap:6px", textInput("g_dir", "Unmixed experiment folder, or study folder", width = "100%"),
-        actionButton("g_pick", "Browse…", style = "margin-top:25px")),
-    helpText(style = "margin-top:-6px", "Filled in with the output folder of your last run in 1. Unmix; change it to gate another one.",
-             "A study gates several unmixed experiments (batches) in one workspace: New study…, then + Add batch… for each."),
+    drop_box("g_dir", "Folder to gate", "g_pick",
+             "The output of 1. Unmix (filled in after a run), or FCS files unmixed on the cytometer (e.g. a SpectroFlo export), or a study folder."),
     actionButton("g_load", "Load / resume", class = "btn-primary"),
-    actionButton("g_newstudy", "New study…", title = "Pick or make an empty folder for the study (it holds study.csv and _gating/; the data stay in the batch folders)"),
-    br(), br(),
+    actionButton("g_newstudy", "New study…", title = "A study gates several unmixed experiments (batches) together. Pick or make an empty folder for it, then + Add batch… for each experiment"),
+    helpText(sprintf("Saved automatically to %s in this folder: copy the folder (a study: with its batch folders) to share or archive.", WS_FILE)),
     textOutput("g_status"), uiOutput("g_batches"), hr(),
     radioButtons("g_step", "Step", choiceNames = step_choices(), choiceValues = unname(STEPS)),
     selectInput("g_dot", "Dot size (all plots)", DOT_SIZES, selected = "1"),
@@ -234,7 +263,9 @@ gate_server <- function(input, output, session) {
     v <- f(); memo_env[[name]] <- list(key = key, val = v); v }
   dot <- reactive(as.numeric(input$g_dot %||% "1"))   # dot size, screen pixels
   pmeta <- new.env()    # plotly source -> which shape is which gate, plotted ranges
-  save_st <- function() { f <- file.path(g$dir, "_gating/state.rds"); saveRDS(g$st, paste0(f, ".tmp")); file.rename(paste0(f, ".tmp"), f) }   # whole file or none: a crash mid-save never leaves it half written
+  save_st <- function() { f <- file.path(g$dir, "_gating/state.rds"); st <- g$st; st$saved <- as.numeric(Sys.time())   # which copy is newer (load_state)
+    saveRDS(st, paste0(f, ".tmp")); file.rename(paste0(f, ".tmp"), f)   # whole file or none: a crash mid-save never leaves it half written
+    tryCatch(write_workspace(g$dir, st, g$study), error = function(e) showNotification(paste(WS_FILE, "not saved:", conditionMessage(e)), type = "warning")) }
   ldch <- function() { p <- g$st$panel; if ("Viability" %in% names(p)) p[["Viability"]] else NA_character_ }
   nxp <- function() g$st$panel[names(g$st$panel) != "Viability"]   # N x N markers: viability is corrected in the Live step
   axes <- function(step) if (step == "live") c(ldch(), g$st$live_y) else GATE_AXES[[step]]
@@ -254,23 +285,28 @@ gate_server <- function(input, output, session) {
     g$dir <- d; g$study <- read_study(d); g$st <- NULL; g$s <- NULL; g$bsel <- NULL
     if (nrow(g$study)) load_dir(d) else g$msg <- "New study. + Add batch… for each unmixed experiment folder (the first one's gates, if any, start the study)."
   })
-  observeEvent(input$g_addbatch, { d <- g$dir; req(d, is_study(d)); b <- choose_folder(); req(nzchar(b))
+  observeEvent(input$g_addbatch, add_batch_dir(choose_folder()))
+  observeEvent(input$pear_drop, if (identical(input$pear_drop$id, "g_batchdrop")) add_batch_dir(drop_dir(input$pear_drop$path)))   # dropped on the batch list
+  add_batch_dir <- function(b) { d <- g$dir; req(d, is_study(d), length(b) == 1, nzchar(b))
+    if (!dir.exists(b)) return(showNotification("Folder not found.", type = "error"))
     if (!nrow(list_samples(b))) return(showNotification("No unmixed FCS files in that folder.", type = "error"))
     nm <- tryCatch(add_batch(d, b), error = function(e) { showNotification(conditionMessage(e), type = "error"); NULL }); req(nm)
     showNotification(sprintf("Added batch %s.", nm)); load_dir(d)
-  })
+  }
 
-  # ---- load: build the concatenated sample + suggested gates once, then resume from state.rds ----
+  # ---- load: build the concatenated sample + suggested gates once, then resume from state.rds (or Pear workspace.json) ----
   observeEvent(input$g_load, load_dir(sub("/+$", "", path.expand(input$g_dir))))
   load_dir <- function(d) tryCatch({   # any error is reported, never ends the session (grey screen)
     if (!dir.exists(d)) return(showNotification("Folder not found.", type = "error"))   # this app's output, SpectroFlo-unmixed FCS, or a study
+    if (restore_study(d)) showNotification(paste(STUDY_FILE, "was missing: made again from", WS_FILE), duration = 12)
     study <- if (is_study(d)) read_study(d)
     if (!is.null(study)) {
       g$dir <- d; g$study <- study
       if (!nrow(study)) { g$st <- NULL; g$s <- NULL; return(g$msg <- "Empty study: + Add batch… for each unmixed experiment folder.") }
-      miss <- study$dir[!dir.exists(study$dir)]
-      if (length(miss)) return(showNotification(paste0("Batch folder(s) not found: ", paste(miss, collapse = ", "),
-        ". Mount the drive, or correct the paths in ", file.path(d, STUDY_FILE), "."), type = "error", duration = NULL))
+      miss <- !dir.exists(study$dir)
+      if (any(miss)) return(showNotification(paste0("Batch folder(s) not found: ", paste(sprintf("%s (%s)", study$batch[miss], study$stored[miss]), collapse = ", "),
+        ". Put them beside the study folder (or mount the drive), or correct the paths in ", file.path(d, STUDY_FILE), "."), type = "error", duration = NULL))
+      write_study(d, study)   # found by name after a move, or stored absolute: rewritten relative where possible
       pn <- lapply(study$dir, read_panel); key <- function(p) paste(sort(paste(names(p), p)), collapse = "|")
       bad <- study$batch[vapply(pn, key, "") != key(pn[[1]])]
       if (length(bad)) return(showNotification(paste0("Batch(es) ", paste(bad, collapse = ", "), " have a different panel (marker names / fluorophores) from ",
@@ -290,13 +326,14 @@ gate_server <- function(input, output, session) {
     if (!isTRUE(g$bsel %in% study$batch)) g$bsel <- NULL
     for (e in list(fcache, acache, bcache)) { rm(list = ls(e), envir = e); e$order <- character() }
     rm(list = ls(memo_env), envir = memo_env)
-    sf <- file.path(d, "_gating/state.rds"); mf <- file.path(d, "_gating/merged.rds")
+    mf <- file.path(d, "_gating/merged.rds")
     n_us <- if (is.null(study)) 20000 else max(2000, 20000 %/% nrow(study))   # unstained events kept per file (stored in state.rds)
     withProgress(message = "Loading", value = 0, {
-      f1 <- if (!is.null(study)) file.path(study$dir[1], "_gating/state.rds")
-      st0 <- if (file.exists(sf)) migrate_state(read_rds_data(sf))
-             else if (length(f1) && file.exists(f1)) { showNotification(sprintf("Study started from the gates of %s (batch %s).", study$dir[1], study$batch[1]), duration = 12)
-                                                       prefix_rels(migrate_state(read_rds_data(f1)), study$batch[1]) }
+      ls <- load_state(d); if (!is.null(ls$note)) showNotification(ls$note, duration = 15)
+      f1 <- if (!is.null(study) && is.null(ls$st)) load_state(study$dir[1])$st
+      st0 <- if (!is.null(ls$st)) migrate_state(ls$st)
+             else if (!is.null(f1)) { showNotification(sprintf("Study started from the gates of %s (batch %s).", study$dir[1], study$batch[1]), duration = 12)
+                                      prefix_rels(migrate_state(f1), study$batch[1]) }
       ms <- merge_set(g$s); if (!nrow(ms)) ms <- stained()   # every stained tube is an FMO: concatenate those
       M <- if (file.exists(mf)) load_merged(mf)
       if (!identical(attr(M, "files"), ms$rel) || !identical(attr(M, "cap"), MERGE_CAP) || !identical(attr(M, "stamp"), file_stamp(ms$path))) {   # new or re-unmixed files, or an older version
@@ -349,7 +386,7 @@ gate_server <- function(input, output, session) {
     tagList(hr(), strong(sprintf("Study: %d batch(es)", nrow(b))),
       helpText("Click a batch to show it in the scatter steps, Gating tree and Review. Gates moved there apply to that batch only (orange);",
                "the gating tree itself is shared, so every batch reports the same populations."),
-      div(style = "border:1px solid #ddd;border-radius:4px;max-height:320px;overflow-y:auto;font-size:13px",
+      div(style = "border:1px solid #ddd;border-radius:4px;max-height:320px;overflow-y:auto;font-size:13px", `data-drop-input` = "g_batchdrop",
           item("", "All batches (study gates)"), rows),
       div(style = "margin-top:6px", actionButton("g_addbatch", "+ Add batch…"),
           actionButton("g_breset", "Reset batch to study gates", title = "Removes the selected batch's own gates (scatter, live and this strategy's tree)")))

@@ -82,14 +82,31 @@ list_samples <- function(dir) {
 # study (st$gates, st$geom) <- batch (st$gate_batch[[b]], st$geom_batch[[b]]) <- file (st$overrides, st$geom_override).
 STUDY_FILE <- "study.csv"
 is_study <- function(dir) file.exists(file.path(dir, STUDY_FILE))
-read_study <- function(dir) { b <- read.csv(file.path(dir, STUDY_FILE), colClasses = "character"); b[nzchar(b$batch), c("batch", "dir")] }
+# Batch folders are stored relative to the study folder when inside it or beside it ("../Run 1_AutoSpectral"), so the
+# whole tree can be moved or copied; else absolute. read_study: dir = the folder found (stored path, else a folder of that
+# name in or beside the study folder), stored = as written in study.csv.
+rel_dir <- function(path, base) {   # NA when path is neither below base nor below base's parent
+  p <- strsplit(normalizePath(path, mustWork = FALSE), "/", fixed = TRUE)[[1]]; b <- strsplit(normalizePath(base, mustWork = FALSE), "/", fixed = TRUE)[[1]]
+  k <- 0; while (k < min(length(p), length(b)) && p[k + 1] == b[k + 1]) k <- k + 1
+  up <- length(b) - k; if (k < 2 || up > 1 || k == length(p)) return(NA_character_)
+  paste(c(rep("..", up), p[-seq_len(k)]), collapse = "/") }
+find_batch <- function(stored, study) {
+  abs <- grepl("^(/|~)", stored); nm <- basename(stored)
+  cand <- c(if (abs) path.expand(stored) else file.path(study, stored), file.path(study, nm), file.path(dirname(study), nm))
+  k <- which(dir.exists(cand))[1]; if (is.na(k)) cand[1] else sub("/+$", "", normalizePath(cand[k])) }
+read_study <- function(dir) { b <- read.csv(file.path(dir, STUDY_FILE), colClasses = "character"); b <- b[nzchar(b$batch), c("batch", "dir")]
+  b$stored <- b$dir; b$dir <- vapply(b$stored, find_batch, "", study = dir, USE.NAMES = FALSE); b }
+write_study <- function(dir, b) {   # b: batch, dir (found folders); rewritten only when it changes
+  d <- data.frame(batch = b$batch, dir = vapply(b$dir, function(x) { r <- rel_dir(x, dir); if (is.na(r)) x else r }, "", USE.NAMES = FALSE))
+  f <- file.path(dir, STUDY_FILE); old <- if (file.exists(f)) tryCatch(read.csv(f, colClasses = "character"), error = function(e) NULL)
+  if (!identical(old[c("batch", "dir")], d)) write.csv(d, f, row.names = FALSE); invisible(d) }
 new_study <- function(dir) if (!is_study(dir)) write.csv(data.frame(batch = character(), dir = character()), file.path(dir, STUDY_FILE), row.names = FALSE)
 add_batch <- function(dir, bdir) {   # -> the new batch's name: folder name without "_AutoSpectral", made unique
   b <- read_study(dir); bdir <- sub("/+$", "", normalizePath(bdir))
   if (bdir %in% b$dir) stop("That folder is already batch ", b$batch[b$dir == bdir], ".")
   nm <- gsub("[^A-Za-z0-9_.-]+", "_", sub("_AutoSpectral$", "", basename(bdir))); n0 <- nm; k <- 1
   while (nm %in% b$batch) { k <- k + 1; nm <- paste0(n0, "_", k) }
-  write.csv(rbind(b, data.frame(batch = nm, dir = bdir)), file.path(dir, STUDY_FILE), row.names = FALSE); nm
+  write_study(dir, rbind(b[c("batch", "dir")], data.frame(batch = nm, dir = bdir))); nm
 }
 study_samples <- function(b) do.call(rbind, lapply(seq_len(nrow(b)), function(i) {
   s <- list_samples(b$dir[i]); if (nrow(s)) { s$rel <- paste0(b$batch[i], "/", s$rel); s$batch <- b$batch[i] }; s }))
@@ -434,6 +451,108 @@ read_template <- function(f, x, st, us = NULL) {
 template_axes <- function(f) { t <- read.csv(f, colClasses = "character"); unique(c(t$x, t$y)) }
 # template marker -> this panel's spelling, ignoring case (MET vs met); unmatched names pass through unchanged
 axis_case <- function(v, panel) { n <- c(names(panel), SCATTER); i <- match(tolower(v), tolower(n)); ifelse(is.na(i), v, n[i]) }
+# ---- Pear workspace.json: the analysis as plain text, beside the FCS files ------------------------------------------
+# _gating/state.rds is the fast copy; "Pear workspace.json" in the folder itself is the durable one (any JSON reader, for
+# decades): the state minus caches, written on every save. Encoding, exact for every value the state holds:
+# named list = object; unnamed list = array; a vector = array of its values (Inf, -Inf, NaN, NA in number arrays as
+# strings; NA elsewhere null). Anything else is tagged {"~R": type, "~v": values, "~a": attributes}: integers, vectors
+# with names / dim, all-NA or empty vectors, data frames ("df": "~v" = the columns, "~n" = rows).
+WS_FILE <- "Pear workspace.json"
+PEAR_VERSION <- if (nzchar(Sys.getenv("PEAR_VERSION"))) Sys.getenv("PEAR_VERSION") else local({ f <- "../../Info.plist"   # the macOS app: Pear.app/Contents/Info.plist (this folder is Contents/Resources/app)
+  x <- if (file.exists(f)) tryCatch(readLines(f, warn = FALSE), error = function(e) character()) else character(); i <- grep("CFBundleShortVersionString", x)
+  if (length(i) && any(grepl("<string>Pear</string>", x))) sub(".*<string>(.*)</string>.*", "\\1", x[i[1] + 1]) else "development" })
+WS_NUM <- c("Inf", "-Inf", "NaN", "NA")   # how non-finite numbers are written
+ws_str <- function(v) { if (!length(v)) return(character()); v <- enc2utf8(as.character(v)); ok <- !is.na(v) & grepl("^[ -~]*$", v, useBytes = TRUE) & !grepl('["\\\\]', v, useBytes = TRUE)
+  out <- paste0('"', v, '"'); if (all(ok)) return(out); out[!ok] <- ws_str1(v[!ok]); out }
+ws_str1 <- function(v) vapply(v, function(x) {   # JSON strings, ASCII only (\u escapes): any locale reads them back
+  if (is.na(x)) return("null"); cp <- utf8ToInt(x); if (anyNA(cp)) cp <- utf8ToInt(iconv(x, "latin1", "UTF-8"))
+  big <- cp > 0xFFFF; if (any(big)) { k <- cp[big] - 0x10000; cp <- as.list(cp); cp[big] <- Map(c, 0xD800 + k %/% 1024, 0xDC00 + k %% 1024); cp <- unlist(cp) }
+  ch <- ifelse(cp == 34, "\\\"", ifelse(cp == 92, "\\\\", ifelse(cp < 32 | cp > 126, sprintf("\\u%04x", cp), vapply(cp, function(c) intToUtf8(min(c, 126)), ""))))
+  paste0('"', paste(ch, collapse = ""), '"') }, "", USE.NAMES = FALSE)
+ws_json <- function(x, ind = "") {
+  nx <- paste0(ind, "  ")
+  obj <- function(k, v) if (!length(k)) "{}" else paste0("{\n", paste0(nx, ws_str(k), ": ", v, collapse = ",\n"), "\n", ind, "}")
+  arr <- function(v) if (!length(v)) "[]" else paste0("[\n", paste0(nx, v, collapse = ",\n"), "\n", ind, "]")
+  kids <- function(l, i = nx) vapply(l, ws_json, "", i, USE.NAMES = FALSE)
+  vals <- function(v) { v <- unclass(v); attributes(v) <- NULL; paste0("[", paste(switch(typeof(v),
+    double = { s <- sprintf("%.15g", v); i <- which(is.finite(v)); i <- i[as.numeric(s[i]) != v[i]]; s[i] <- sprintf("%.17g", v[i])
+      s[is.na(v)] <- '"NA"'; s[is.nan(v)] <- '"NaN"'; s[v %in% Inf] <- '"Inf"'; s[v %in% -Inf] <- '"-Inf"'; s },
+    integer = ifelse(is.na(v), "null", as.character(v)), character = ws_str(v), logical = ifelse(is.na(v), "null", ifelse(v, "true", "false")),
+    stop("can't write a value of type ", typeof(v), " to ", WS_FILE)), collapse = ","), "]") }
+  tag <- function(type, v, a = NULL) obj(c("~R", "~v", if (length(a)) "~a"), c(ws_str(type), v, if (length(a)) ws_json(a, nx)))
+  okn <- function(n) !is.null(n) && !anyNA(n) && all(nzchar(n)) && !anyDuplicated(n) && !any(startsWith(n, "~"))
+  if (is.null(x)) return("null")
+  a <- attributes(x); n <- names(x); nnx <- paste0(nx, "  ")
+  if (is.list(x)) {
+    if (is.null(a)) return(arr(kids(x)))
+    if (identical(names(a), "names") && okn(n)) return(obj(n, kids(x)))
+    if (identical(class(x), "data.frame") && setequal(names(a), c("names", "class", "row.names")) && okn(n)) {
+      rn <- attr(x, "row.names"); auto <- identical(rn, seq_len(nrow(x)))
+      return(obj(c("~R", "~n", "~v", if (!auto) "~rn"), c(ws_str("df"), nrow(x), ws_json(as.list(x), nx), if (!auto) ws_json(rn, nx)))) }
+    return(tag("list", if (length(x)) paste0("[\n", paste0(nnx, kids(x, nnx), collapse = ",\n"), "\n", nx, "]") else "[]", a))
+  }
+  t <- c(double = "num", integer = "int", character = "chr", logical = "lgl")[typeof(x)]
+  if (is.na(t)) stop("can't write a value of type ", typeof(x), " to ", WS_FILE)
+  plain <- is.null(a) && length(x) > 0 && switch(t, num = TRUE, int = FALSE, lgl = !all(is.na(x)), chr = !all(x[!is.na(x)] %in% WS_NUM))
+  if (plain) vals(x) else tag(t, vals(x), a)
+}
+ws_value <- function(j) {   # parsed JSON (jsonlite::parse_json) -> R value
+  num <- function(e) if (is.null(e)) NA_real_ else if (is.numeric(e)) as.double(e) else
+    switch(e, `Inf` = Inf, `-Inf` = -Inf, `NaN` = NaN, `NA` = NA_real_, stop("not a number: ", e))
+  as_vec <- function(v, t) switch(t, num = vapply(v, num, 0), int = vapply(v, function(e) if (is.null(e)) NA_integer_ else as.integer(e), 0L),
+    chr = vapply(v, function(e) if (is.null(e)) NA_character_ else as.character(e), ""), lgl = vapply(v, function(e) if (is.null(e)) NA else as.logical(e), NA),
+    stop("unknown type ", t))
+  if (is.null(j)) return(NULL)
+  if (!is.list(j)) stop("unexpected value")
+  if (!is.null(names(j))) {
+    if (!"~R" %in% names(j)) return(lapply(j, ws_value))
+    t <- j[["~R"]]; v <- j[["~v"]]
+    if (identical(t, "df")) { x <- lapply(v, ws_value); n <- as.integer(j[["~n"]])
+      return(structure(x, class = "data.frame", row.names = if (is.null(j[["~rn"]])) .set_row_names(n) else ws_value(j[["~rn"]]))) }
+    x <- if (identical(t, "list")) lapply(v, ws_value) else as_vec(v, t)
+    if (!is.null(j[["~a"]])) attributes(x) <- lapply(j[["~a"]], ws_value)
+    return(x)
+  }
+  sc <- vapply(j, function(e) is.null(e) || (!is.list(e) && length(e) == 1), TRUE)
+  if (!length(j) || !all(sc) || all(vapply(j, is.null, TRUE))) return(lapply(j, ws_value))
+  k <- unlist(lapply(j, typeof)); s <- unlist(j[k == "character"])
+  as_vec(j, if (any(k %in% c("integer", "double"))) "num" else if (any(k == "logical")) "lgl" else if (all(s %in% WS_NUM)) "num" else "chr")
+}
+# st minus caches (unstained events), with the batches of a study relative to its folder (write_study)
+write_workspace <- function(dir, st, study = NULL) {
+  st$unstained_raw <- NULL
+  b <- if (length(study)) { d <- data.frame(batch = study$batch, dir = vapply(study$dir, function(x) { r <- rel_dir(x, dir); if (is.na(r)) x else r }, "", USE.NAMES = FALSE)); d }
+  hd <- list(format = "Pear workspace", format_version = 1L, pear_version = PEAR_VERSION, saved = format(Sys.time(), "%Y-%m-%d %H:%M:%S %Z"),
+    about = paste("The gating analysis of the FCS files in this folder (panel, cofactors, gates, gating tree, corrections, figures).",
+                  "Pear reopens it from here when the folder is copied or moved. Copy the whole folder to share or archive it."))
+  txt <- paste0("{\n", paste0("  ", ws_str(names(hd)), ": ", vapply(hd, function(v) if (is.character(v)) ws_str(v) else as.character(v), ""), ",\n", collapse = ""),
+                if (!is.null(b)) paste0('  "study_batches": ', ws_json(b, "  "), ",\n"), '  "state": ', ws_json(st, "  "), "\n}\n")
+  f <- file.path(dir, WS_FILE); writeBin(charToRaw(enc2utf8(txt)), paste0(f, ".tmp")); file.rename(paste0(f, ".tmp"), f); invisible(f)
+}
+read_workspace <- function(dir) {   # -> list(state, study_batches, ...); an error if the file isn't a Pear workspace
+  f <- file.path(dir, WS_FILE); txt <- readChar(f, file.size(f), useBytes = TRUE); Encoding(txt) <- "UTF-8"
+  j <- jsonlite::parse_json(txt)
+  if (!identical(j[["format"]], "Pear workspace") || !is.list(j[["state"]])) stop(WS_FILE, " is not a Pear workspace.")
+  w <- list(state = ws_value(j[["state"]]), study_batches = ws_value(j[["study_batches"]]), saved = j[["saved"]], pear_version = j[["pear_version"]])
+  if (!plain_data(w$state) || !is.list(w$state)) stop(WS_FILE, " does not hold a Pear analysis.")
+  w
+}
+# The analysis of folder dir: state.rds, unless it is missing, unreadable or older than Pear workspace.json (st$saved,
+# set on every save). -> list(st = NULL when neither exists, note = why the JSON copy was used)
+load_state <- function(dir) {
+  sf <- file.path(dir, "_gating/state.rds"); wf <- file.path(dir, WS_FILE)
+  rd <- if (file.exists(sf)) tryCatch(read_rds_data(sf), error = function(e) e)
+  ok <- is.list(rd) && !inherits(rd, "error")
+  if (!file.exists(wf)) { if (inherits(rd, "error")) stop(conditionMessage(rd)); return(list(st = if (ok) rd)) }
+  ws <- tryCatch(read_workspace(dir), error = function(e) e)
+  if (inherits(ws, "error")) { if (ok) return(list(st = rd)); stop(WS_FILE, " could not be read: ", conditionMessage(ws)) }
+  if (ok && !isTRUE(ws$state[["saved"]] > (if (is.numeric(rd[["saved"]])) rd[["saved"]] else 0))) return(list(st = rd))
+  list(st = ws$state, note = if (!ok) sprintf("Analysis restored from %s (_gating/state.rds was %s).", WS_FILE, if (is.null(rd)) "missing" else "unreadable"))
+}
+# a study folder whose study.csv is lost: made again from Pear workspace.json
+restore_study <- function(dir) { if (is_study(dir) || !file.exists(file.path(dir, WS_FILE))) return(invisible(FALSE))
+  b <- tryCatch(read_workspace(dir)$study_batches, error = function(e) NULL); if (!is.data.frame(b) || !nrow(b)) return(invisible(FALSE))
+  write.csv(b[c("batch", "dir")], file.path(dir, STUDY_FILE), row.names = FALSE); invisible(TRUE) }
 # yesterday's state (tree of rectangles keyed by population) -> current model
 migrate_state <- function(st) {
   if (is.null(st$tree) || "shape" %in% names(st$tree)) return(st)

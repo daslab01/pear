@@ -1,13 +1,15 @@
-# Shiny front end: tab 1 unmix_engine.R (+ spectroflo_library.R), tab 2 gate_engine.R (UI in gate_ui.R; Figures tab in figures.R),
-# tab 3 compare_engine.R.  Run:  Rscript -e 'shiny::runApp("path/to/app", launch.browser = TRUE)'
+# Shiny front end: tab 1 unmix_engine.R (+ spectroflo_library.R), tab 2 gate_engine.R (UI in gate_ui.R), tab 3 figures.R;
+# More > Compare with SpectroFlo: compare_engine.R.  Run:  Rscript -e 'shiny::runApp("path/to/app", launch.browser = TRUE)'
 library(shiny)
-source("spectroflo_library.R", local = TRUE)
-source("unmix_engine.R", local = TRUE)
-source("gate_engine.R", local = TRUE)
-source("gate_ui.R", local = TRUE)
-source("figures.R", local = TRUE)
-source("af_gate_ui.R", local = TRUE)
-source("compare_engine.R", local = TRUE)
+# Pear's files are UTF-8 (×, …, —): make sure R reads and shows them so, whatever locale the Mac passes in
+if (!isTRUE(l10n_info()[["UTF-8"]])) invisible(Sys.setlocale("LC_CTYPE", "en_US.UTF-8"))
+source("spectroflo_library.R", local = TRUE, encoding = "UTF-8")
+source("unmix_engine.R", local = TRUE, encoding = "UTF-8")
+source("gate_engine.R", local = TRUE, encoding = "UTF-8")
+source("gate_ui.R", local = TRUE, encoding = "UTF-8")
+source("figures.R", local = TRUE, encoding = "UTF-8")
+source("af_gate_ui.R", local = TRUE, encoding = "UTF-8")
+source("compare_engine.R", local = TRUE, encoding = "UTF-8")
 ENGINE <- normalizePath("unmix_engine.R")
 
 # Native macOS folder picker (browsers can't hand a local folder path to Shiny).
@@ -16,8 +18,6 @@ choose_folder <- function() {
                                 stdout = TRUE, stderr = FALSE))
   if (length(p)) sub("/$", "", p) else ""
 }
-folder_row <- function(id, label, btn) div(style = "display:flex;gap:6px",
-  textInput(id, label, width = "100%"), actionButton(btn, "Browse…", style = if (is.null(label)) NULL else "margin-top:25px"))
 
 # Remembered between sessions: last SpectroFlo library folder.
 PREFS <- file.path(Sys.getenv("DLS_TEMPLATES", "templates"), "..", "prefs.rds")
@@ -25,6 +25,7 @@ read_prefs <- function() if (file.exists(PREFS)) tryCatch(readRDS(PREFS), error 
 get_pref <- function(k, default = "") { p <- read_prefs(); if (is.null(p[[k]])) default else p[[k]] }
 set_pref <- function(k, v) { p <- read_prefs(); p[[k]] <- v; try(saveRDS(p, PREFS), silent = TRUE) }
 
+DROP_IDS <- c("exp", "ctrl", "xml_dir", "out", "g_dir", "cmp_sf", "cmp_as")   # text inputs a dropped folder may fill in
 pick_id <- function(dye) paste0("xp_", gsub("[^A-Za-z0-9]", "_", dye))
 # cells gates for autofluorescence saved by the last run into an output folder (unmix_engine.R writes af_gates.rds)
 saved_af_gates <- function(out) { f <- file.path(out, "_AutoSpectral_QC", "af_gates.rds")
@@ -36,7 +37,7 @@ run_stage <- function(lines, alive, exit_status = NA) {
   last <- function(p) { k <- grep(p, lines); if (length(k)) lines[max(k)] else NA_character_ }
   run <- "progress-bar-striped active"
   if (has("^== Done")) return(list(pct = 100, cls = "progress-bar-success",
-                                   text = paste0(sub("^== ", "", last("^== Done")), ". Next: 2. Gate or 3. Compare (the folder is filled in there).")))
+                                   text = paste0(sub("^== ", "", last("^== Done")), ". Next: 2. Gate (the folder is filled in there).")))
   if (has("^Error|Error in |Execution halted") || (!alive && (is.na(exit_status) || exit_status != 0)))
     return(list(pct = 100, cls = "progress-bar-danger", text = "Stopped with an error: see the log on the right."))
   if (has("^\\[[0-9]+/[0-9]+\\]")) {
@@ -63,9 +64,9 @@ PLUGINS <- lapply(list.files(Sys.getenv("DLS_PLUGINS", "plugins"), "\\.R$", full
 PLUGINS <- Filter(function(e) !is.null(e) && exists("tab", e, inherits = FALSE), PLUGINS)
 
 SPECTRA_SOURCES <- c(
-  "Single-stain controls recorded with this experiment (FCS files)" = "controls",
-  "SpectroFlo library export (one XML file per control)" = "spectroflo_xml",
-  "Generic Aurora spectra built into AutoSpectral (no controls)" = "library")
+  "Single-stain controls of this experiment (default)" = "controls",
+  "SpectroFlo library (XML export)" = "spectroflo_xml",
+  "Generic Aurora spectra (no controls)" = "library")
 GAIN_MODES <- c(
   "Calibrate from SpectroFlo's Unmixed/ export in this folder (exact)" = "spectroflo",
   "Saved profile for this user setting" = "saved",
@@ -111,30 +112,31 @@ THEME_HEAD <- tags$head(
       });
     })();")))
 
-ui <- do.call(navbarPage, c(list("Pear", id = "main_tab", header = THEME_HEAD,
- tabPanel("1. Unmix",
+ui <- do.call(navbarPage, c(list(span(tags$img(src = "pear.png", alt = "", height = 28, style = "margin:-6px 6px -4px 0;vertical-align:baseline"), "Pear"),
+                                 windowTitle = "Pear", id = "main_tab", header = tagList(THEME_HEAD, DROP_HEAD),
+ tabPanel("1. Unmix (optional)",
   sidebarLayout(
     sidebarPanel(width = 5,
       h4("1. Experiment folder"),
-      folder_row("exp", NULL, "pick_exp"),
+      drop_box("exp", "The export folder holding Raw/", "pick_exp"),
       tableOutput("summary"),
       h4("2. Fluorophore spectra"),
       radioButtons("mode", NULL, SPECTRA_SOURCES),
       conditionalPanel("input.mode == 'controls'",
-        folder_row("ctrl", "Controls folder", "pick_ctrl"),
-        actionButton("draft", "Draft control file"),
-        helpText("Check fluorophore / marker / universal.negative; double-click a cell to edit."),
+        drop_box("ctrl", "Single-stain controls folder", "pick_ctrl",
+                 "One FCS file per dye, plus unstained (e.g. Raw/Reference Group: filled in when the experiment has one)."),
+        actionButton("draft", "Match controls to dyes"),
+        helpText("Pear guesses each control's dye, marker and unstained from its file name. Check every row in the table: right dye,",
+                 "marker, beads or cells, universal.negative? Fix any 'No match' (double-click a cell), then Run."),
         selectizeInput("lib_over", "Use the Aurora library spectrum instead of the control for", choices = NULL, multiple = TRUE),
-        helpText("For a control that is wrong (contaminated, mislabelled, degraded tandem). The run stops and names it if a spectrum looks unlike the library.")),
+        helpText("For a bad control (contaminated, mislabelled, degraded tandem). Run stops and names any spectrum unlike the library.")),
       conditionalPanel("input.mode == 'spectroflo_xml'",
-        folder_row("xml_dir", "SpectroFlo library export folder", "pick_xml"),
-        helpText("SpectroFlo: Library > Reference Controls > Export. One XML file per control; any number of controls."),
+        drop_box("xml_dir", "SpectroFlo library export folder", "pick_xml", "SpectroFlo: Library > Reference Controls > Export (one XML file per control)."),
         selectizeInput("xml_dyes", "Dyes in this experiment", choices = NULL, multiple = TRUE),
         uiOutput("xml_dye_note"),
         uiOutput("xml_picks_ui"),
         strong("Detector gain conversion"),
-        helpText("Library spectra are stored at the gains the library was recorded with. SpectroFlo converts them to",
-                 "the experiment's user setting before unmixing; this does the same."),
+        helpText("Converts the library spectra to this experiment's detector gains, as SpectroFlo does."),
         radioButtons("gain_mode", NULL, GAIN_MODES),
         conditionalPanel("input.gain_mode == 'saved'", selectInput("gain_profile", "Profile", choices = NULL)),
         actionButton("check_xml", "Check spectra"),
@@ -149,7 +151,7 @@ ui <- do.call(navbarPage, c(list("Pear", id = "main_tab", header = THEME_HEAD,
       radioButtons("method", NULL, c("AutoSpectral: autofluorescence fitted cell by cell" = "AutoSpectral",
                                      "OLS with one autofluorescence spectrum (as SpectroFlo does)" = "OLS")),
       h4("5. Output"),
-      textInput("out", "Output folder", width = "100%"),
+      div(`data-drop-input` = "out", textInput("out", "Output folder", width = "100%")),
       actionButton("run", "Run unmixing", class = "btn-primary"),
       uiOutput("run_progress")
     ),
@@ -171,7 +173,7 @@ ui <- do.call(navbarPage, c(list("Pear", id = "main_tab", header = THEME_HEAD,
  ),
  tabPanel("2. Gate", gate_ui(), pkg_footer(c("shiny", "flowCore", "KernSmooth", "plotly", "png", "jsonlite", "ragg", "AutoSpectral"))),
  tabPanel(FIG_TAB, fig_ui(), pkg_footer(c("shiny", "ragg", "KernSmooth", "jsonlite"))),
- tabPanel("3. Compare with SpectroFlo",
+ navbarMenu("More", tabPanel("Compare with SpectroFlo",
   sidebarLayout(
     sidebarPanel(width = 4,
       folder_row("cmp_sf", "SpectroFlo Unmixed folder", "pick_cmp_sf"),
@@ -197,7 +199,7 @@ ui <- do.call(navbarPage, c(list("Pear", id = "main_tab", header = THEME_HEAD,
                  selectizeInput("cmp_bi_ch", "Channels (paired in order: 1-2, 3-4, …)", choices = NULL, multiple = TRUE, width = "100%"),
                  actionButton("cmp_bi_go", "Draw"), imageOutput("cmp_bi", height = "auto"))
       ))
-  ), pkg_footer(c("shiny", "DT", "ggplot2", "ragg", "flowCore", "AutoSpectral")))),
+  ), pkg_footer(c("shiny", "DT", "ggplot2", "ragg", "flowCore", "AutoSpectral"))))),
  lapply(PLUGINS, `[[`, "tab")))
 
 server <- function(input, output, session) {
@@ -212,6 +214,12 @@ server <- function(input, output, session) {
   observeEvent(input$pick_xml, updateTextInput(session, "xml_dir", value = choose_folder()))
   observeEvent(input$pick_cmp_sf, updateTextInput(session, "cmp_sf", value = choose_folder()))
   observeEvent(input$pick_cmp_as, updateTextInput(session, "cmp_as", value = choose_folder()))
+  observeEvent(input$pear_drop, {   # a folder dropped on a folder box (pearDrop): as if typed or picked with Browse…
+    id <- input$pear_drop$id; p <- drop_dir(input$pear_drop$path)
+    if (identical(id, "g_batchdrop")) return()                          # study batch list: gate_server adds it
+    if (!isTRUE(id %in% DROP_IDS)) return(showNotification("Drop folders on a folder box.", duration = 5))
+    if (!is.null(p)) updateTextInput(session, id, value = p)
+  })
   updateTextInput(session, "xml_dir", value = get_pref("xml_dir"))
 
   # Panel dye names of the chosen experiment (.Expt, else SpectroFlo's Unmixed/ export); empty when neither exists,
@@ -449,7 +457,7 @@ server <- function(input, output, session) {
   observeEvent(input$run, {
     req(rv$scan, nzchar(input$out))
     if (!length(input$unst)) return(showNotification("Pick at least one unstained file.", type = "error"))
-    if (input$mode == "controls" && is.null(rv$ctrl_csv)) return(showNotification("Draft and check the control file first.", type = "error"))
+    if (input$mode == "controls" && is.null(rv$ctrl_csv)) return(showNotification("Click Match controls to dyes and check the table first.", type = "error"))
     if (input$mode == "library" && !length(input$panel)) return(showNotification("Panel is empty.", type = "error"))
     if (input$mode == "spectroflo_xml") {
       if (is.null(xml_lib())) return(showNotification("Pick the SpectroFlo library export folder.", type = "error"))
@@ -474,7 +482,7 @@ server <- function(input, output, session) {
       args <- c(args, list(xml_dir = input$xml_dir, xml_picks = picks_run, gain = if (input$gain_mode == "none") NULL else rv$gain))
     }
     rv$job <- callr::r_bg(function(engine, args) {
-                            source(file.path(dirname(engine), "spectroflo_library.R")); source(engine); do.call(run_unmix, args) },
+                            source(file.path(dirname(engine), "spectroflo_library.R"), encoding = "UTF-8"); source(engine, encoding = "UTF-8"); do.call(run_unmix, args) },
                           list(engine = ENGINE, args = args), stdout = rv$log_file, stderr = "2>&1",
                           env = c(callr::rcmd_safe_env(), DLS_GAIN_PROFILES = gain_profile_dir()))
   })
@@ -500,7 +508,7 @@ server <- function(input, output, session) {
     if (length(out)) paste(out, collapse = "\n") else "Messages from Check spectra and Run unmixing appear here."
   })
 
-  # Tabs 2 and 3 follow tab 1: once a run has finished (or the output folder already holds one), fill in the unmixed
+  # Gate and Compare follow tab 1: once a run has finished (or the output folder already holds one), fill in the unmixed
   # folder there, unless a different folder has been typed in by hand. The last one is remembered for next time.
   prefill_unmixed <- function(out) isolate({
     if (!length(out) || !nzchar(out) || !file.exists(file.path(out, "_AutoSpectral_QC/fcs_control_file.csv"))) return(invisible())
@@ -533,7 +541,7 @@ server <- function(input, output, session) {
           if (alive) span(style = "color:#777", sprintf("  (%d min %02d s so far)", as.integer(secs %/% 60), as.integer(floor(secs %% 60))))))
   })
 
-  # ---- tab 3: compare with SpectroFlo ----
+  # ---- More > Compare with SpectroFlo ----
   observeEvent(input$cmp_run, {
     req(dir.exists(input$cmp_sf), dir.exists(input$cmp_as))
     rv$cmp <- withProgress(message = "Reading both versions of every file", value = 0, {

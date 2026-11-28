@@ -2,7 +2,7 @@
 # drawn by the same code and gates as the Gate tab (gate edits there update them), and exported as vector PDF or
 # 600-dpi PNG exactly as shown. Kept in state.rds (st$figs = list of figures, each with its panels).
 # fig_server runs inside gate_server (gate_ui.R), on its state g and helpers (lay_view, axes_for, tree_choices, ...).
-FIG_TAB <- "Figures"
+FIG_TAB <- "3. Figures"
 FIG_PXMM <- 3.2; FIG_GRID <- 5; FIG_M <- 10; FIG_GAP <- 5; FIG_SIDE <- 60; FIG_PT <- 7   # screen px / mm; snap grid, page margin, gap, new panel (mm); font (pt)
 FIG_PAGES <- list(portrait = c(210, 297), landscape = c(297, 210))   # A4, mm
 FIG_TYPES <- c("Pseudocolour" = "pseudo", "Contour + outliers" = "contour", "Dot (black)" = "dot")
