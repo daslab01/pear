@@ -61,7 +61,8 @@ test_that("gate_server: a study loads its batches and refuses batches with diffe
 
 test_that("af_gate_server: suggested gate, save for one / all ticked files, back to automatic", {
   u1 <- write_fcs(make_events(5000, seed = 1)$x, tempfile(fileext = ".fcs")); u2 <- write_fcs(make_events(5000, seed = 2)$x, tempfile(fileext = ".fcs"))
-  srv <- af_gate_server; formals(srv)$rv <- quote(reactiveValues(af_gates = list()))   # rv is the app-wide state of tab 1
+  # rv is tab 1's app-wide state: one shared object passed in (newer Shiny re-evaluates a default argument per access)
+  rv0 <- reactiveValues(af_gates = list()); srv <- af_gate_server; formals(srv)$rv <- rv0
   testServer(srv, {
     session$setInputs(unst = c(u1, u2), afg_file = u1, afg_save = 1)
     expect_length(rv$af_gates, 0)                                       # no corners yet: nothing saved

@@ -70,9 +70,13 @@ jobs:
           Rscript -e 'if (!requireNamespace("flowCore", quietly = TRUE)) BiocManager::install("flowCore", update = FALSE, ask = FALSE)'
       - name: Install AutoSpectral + AutoSpectralRcpp (pinned, as macos/launch.R)
         timeout-minutes: 30
+        env:
+          GITHUB_PAT: ""
         run: |
-          Rscript -e 'if (!requireNamespace("AutoSpectral", quietly = TRUE)) remotes::install_github(Sys.getenv("AUTOSPECTRAL_REF"), upgrade = "never", dependencies = FALSE)'
-          Rscript -e 'if (!requireNamespace("AutoSpectralRcpp", quietly = TRUE)) remotes::install_github(Sys.getenv("AUTOSPECTRALRCPP_REF"), upgrade = "never", dependencies = FALSE)'
+          # Download the pinned commits as plain archives: no GitHub API call, so no token is needed (the runner's
+          # token for this private repo gets "HTTP error 401" from the API for other repositories).
+          Rscript -e 'for (r in c(Sys.getenv("AUTOSPECTRAL_REF"), Sys.getenv("AUTOSPECTRALRCPP_REF"))) { p <- basename(sub("@.*", "", r))
+            if (!requireNamespace(p, quietly = TRUE)) remotes::install_url(paste0("https://github.com/", sub("@", "/archive/", r), ".tar.gz"), upgrade = "never", dependencies = FALSE) }'
           Rscript -e 'stopifnot(requireNamespace("AutoSpectral"), requireNamespace("AutoSpectralRcpp"))'
       - name: Run tests (all, nothing skipped)
         run: Rscript tests/testthat.R
