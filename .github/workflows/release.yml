@@ -1,0 +1,41 @@
+name: release
+
+# Publishes a release when a version tag is pushed:
+#   git tag v2026.11.28 && git push origin v2026.11.28
+# Builds Pear.app (universal: Apple silicon + Intel) with macos/build_app.sh, runs the engine tests first, and
+# attaches Pear-<version>-macOS.zip to a GitHub Release with the notes in .github/release_notes.md.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: "4.5"
+          use-public-rspm: true
+      - name: Engine tests
+        run: |
+          Rscript -e 'p <- c("shiny","DT","plotly","callr","xml2","KernSmooth","MASS","ggplot2","ragg","hexbin","png","jsonlite","testthat","curl","httpuv","BiocManager","codetools"); m <- p[!vapply(p, requireNamespace, TRUE, quietly = TRUE)]; if (length(m)) install.packages(m)'
+          Rscript -e 'if (!requireNamespace("flowCore", quietly = TRUE)) BiocManager::install("flowCore", update = FALSE, ask = FALSE)'
+          PEAR_REPORTER=summary Rscript tests/testthat.R
+      - name: Build Pear.app
+        run: |
+          V="${GITHUB_REF_NAME#v}"
+          sh macos/build_app.sh dist "$V"
+          echo "VERSION=$V" >> "$GITHUB_ENV"
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "dist/Pear-$VERSION-macOS.zip" \
+            --title "Pear $VERSION" --notes-file .github/release_notes.md --verify-tag

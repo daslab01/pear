@@ -10,12 +10,21 @@ Pear is bespoke to our workflow. For a general-purpose, open-source spectral cyt
 
 ## Install (macOS)
 
+**Download the latest version from [Releases](https://github.com/daslab01/pear/releases/latest)**
+(`Pear-<version>-macOS.zip`, Apple silicon and Intel, macOS 13+). The release page has step-by-step install
+instructions. In short:
+
 1. Install R ≥ 4.4 from [cran.r-project.org](https://cran.r-project.org/bin/macosx/) and the Xcode Command
    Line Tools (`xcode-select --install`).
-2. Build the app: `sh macos/build_app.sh`, then open `dist/Pear.app` (right-click › Open the first time).
-   The first start installs the R packages it needs (a few minutes).
+2. Unzip Pear and drag it to Applications. The first time, macOS blocks it (it is not notarised by Apple):
+   open System Settings › Privacy & Security and click **Open Anyway**.
+3. The first start installs the R packages Pear needs (a few minutes).
 
-Or run it from R: `shiny::runApp("app", launch.browser = TRUE)`.
+Build it yourself instead: `sh macos/build_app.sh` makes `dist/Pear.app`. Or run it from R:
+`shiny::runApp("app", launch.browser = TRUE)`.
+
+**Making a new release** (maintainers): update the code, check the tests pass, then
+`git tag v2026.12.01 && git push origin v2026.12.01`. GitHub builds the app and publishes the release by itself.
 
 How to use every step: [`app/README.md`](app/README.md).
 
