@@ -1,0 +1,13 @@
+population,parent,x,y,xgate,ygate,method
+CD45,Live,CD45,SSC-A,+,,first
+T,CD45,CD3,CD56,+,,tallest
+NKT_like,CD45,CD3,CD56,+,+,tallest
+NonT,CD45,CD3,CD56,-,,tallest
+NK,NonT,CD56,CD14,+,-,tallest
+Mono,NonT,CD56,CD14,-,+,tallest
+CD4T,T,CD4,CD8,+,-,tallest
+CD8T,T,CD4,CD8,-,+,tallest
+DNT,T,CD4,CD8,-,-,tallest
+DPT,T,CD4,CD8,+,+,tallest
+gdT,T,TCRgd,CD3,+,,tallest
+CD8T_CD103,CD8T,CD103,SSC-A,+,,tallest

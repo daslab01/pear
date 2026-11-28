@@ -1,0 +1,78 @@
+name: tests
+
+# Runs tests/testthat.R (testthat suite for the Shiny app's engines, server logic and a real app start).
+# Job "engine": no AutoSpectral (fast, required); AutoSpectral-dependent tests skip themselves.
+# Job "autospectral": installs the pinned AutoSpectral + AutoSpectralRcpp (compiles C++, ~5-10 min uncached) and
+#   runs everything, including unmixing a synthetic experiment and starting the app. Allowed to fail so a slow or
+#   broken GitHub install never blocks the engine tests.
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  LANG: en_US.UTF-8
+  LC_ALL: en_US.UTF-8
+  R_KEEP_PKG_SOURCE: "no"
+  PEAR_REPORTER: summary
+  CRAN_DEPS: >-
+    "shiny","DT","plotly","callr","xml2","KernSmooth","MASS","ggplot2","ragg","hexbin","png","jsonlite",
+    "testthat","curl","httpuv","remotes","BiocManager","codetools"
+  # AutoSpectral's Imports, installed from CRAN binaries first: its DESCRIPTION lists `Remotes: bioc::FlowSOM`, which
+  # remotes 2.5.0 rejects ("Unknown remote type: bioc"), so it is then installed with dependencies = FALSE.
+  AUTOSPECTRAL_IMPORTS: >-
+    "scattermore","tripack","lifecycle","parallelly","RhpcBLASctl","FNN","cowplot","viridisLite","isoband","Rcpp","RcppArmadillo"
+  AUTOSPECTRAL_REF: DrCytometer/AutoSpectral@43e1329989db18a997536ad67d2e7c221005237a
+  AUTOSPECTRALRCPP_REF: DrCytometer/AutoSpectralRcpp@9c239619808b7ff1ba0b4dc5dba6175fa29c40ec
+
+jobs:
+  engine:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: "4.5"
+          use-public-rspm: true
+      - name: Cache R library
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.R_LIBS_USER }}
+          key: rlib-engine-${{ runner.os }}-${{ hashFiles('.github/workflows/tests.yml') }}
+      - name: Install dependencies
+        run: |
+          Rscript -e 'p <- c(${{ env.CRAN_DEPS }}); m <- p[!vapply(p, requireNamespace, TRUE, quietly = TRUE)]; if (length(m)) install.packages(m)'
+          Rscript -e 'if (!requireNamespace("flowCore", quietly = TRUE)) BiocManager::install("flowCore", update = FALSE, ask = FALSE)'
+      - name: Run tests
+        run: Rscript tests/testthat.R
+
+  autospectral:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: "4.5"
+          use-public-rspm: true
+      - name: Cache R library (incl. AutoSpectral)
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.R_LIBS_USER }}
+          key: rlib-autospectral-${{ runner.os }}-${{ hashFiles('.github/workflows/tests.yml') }}
+      - name: Install dependencies
+        run: |
+          Rscript -e 'p <- c(${{ env.CRAN_DEPS }}, ${{ env.AUTOSPECTRAL_IMPORTS }}); m <- p[!vapply(p, requireNamespace, TRUE, quietly = TRUE)]; if (length(m)) install.packages(m)'
+          Rscript -e 'if (!requireNamespace("flowCore", quietly = TRUE)) BiocManager::install("flowCore", update = FALSE, ask = FALSE)'
+      - name: Install AutoSpectral + AutoSpectralRcpp (pinned, as macos/launch.R)
+        timeout-minutes: 30
+        run: |
+          Rscript -e 'if (!requireNamespace("AutoSpectral", quietly = TRUE)) remotes::install_github(Sys.getenv("AUTOSPECTRAL_REF"), upgrade = "never", dependencies = FALSE)'
+          Rscript -e 'if (!requireNamespace("AutoSpectralRcpp", quietly = TRUE)) remotes::install_github(Sys.getenv("AUTOSPECTRALRCPP_REF"), upgrade = "never", dependencies = FALSE)'
+          Rscript -e 'stopifnot(requireNamespace("AutoSpectral"), requireNamespace("AutoSpectralRcpp"))'
+      - name: Run tests (all, nothing skipped)
+        run: Rscript tests/testthat.R

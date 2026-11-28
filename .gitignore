@@ -1,0 +1,17 @@
+# Never commit experiment data or per-user state
+*.fcs
+*.FCS
+*.rds
+*.Expt
+_gating/
+_AutoSpectral_QC/
+_comparison/
+*_AutoSpectral/
+# R / OS
+.Rhistory
+.RData
+.Rproj.user/
+.DS_Store
+# Built app bundles
+*.app/
+dist/

@@ -1,0 +1,14 @@
+population,parent,x,y,xgate,ygate,method
+CD45,Live,CD45,SSC-A,+,,first
+Gran,CD45,CD15,SSC-A,+,,last
+NonGran,CD45,CD15,SSC-A,-,,last
+Neut,Gran,CD16,CD15,+,,tallest
+Eos,Gran,CD16,CD15,-,,tallest
+T,NonGran,CD3,CD19,+,-,tallest
+B,NonGran,CD3,CD19,-,+,tallest
+NonTB,NonGran,CD3,CD19,-,-,tallest
+CD4T,T,CD4,CD8,+,-,tallest
+CD8T,T,CD4,CD8,-,+,tallest
+gdT,T,TCRgd,CD3,+,,tallest
+Mono,NonTB,CD14,CD56,+,-,last
+NK,NonTB,CD14,CD56,-,+,last

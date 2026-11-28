@@ -1,0 +1,801 @@
+# Gating engine for AutoSpectral-unmixed experiments. Used by app.R (tab "2. Gate"); no Shiny in here.
+# Flow: cofactors -> debris / singlet / live polygons (drawn on the concatenated sample, auto-suggested, per-file
+# overrides) -> gating tree of named rectangle / polygon / quadrant gates on Live -> counts, MFIs, QC.
+# All state lives in <unmixed dir>/_gating/state.rds; outputs in <unmixed dir>/_gating/.
+HAVE_FLOWCORE <- requireNamespace("flowCore", quietly = TRUE)   # AutoSpectral's own reader is the fallback
+if (HAVE_FLOWCORE) suppressMessages(library(flowCore))
+SAT <- 4194000                # Aurora scatter ceiling (2^22)
+DEBRIS_WIN <- c(5.2, 6.0)     # log10 FSC-A window holding the debris/cell valley on this Aurora (debris ~4.8, cells 6.1-6.45)
+COFACTORS <- c(1000, 3000, 5000, 10000)
+SCATTER <- c("FSC-A", "FSC-H", "SSC-A", "SSC-H")
+MERGE_CAP <- 5e5              # concatenated sample (and one file shown on its own): every event, at most this many
+
+# ---- files from an experiment folder: untrusted (shared folders, other people's experiments) --------------------
+# .rds files there are read as plain data only: an environment (active bindings), function, formula or S4 object can run
+# code when touched, so readRDS() of a crafted state.rds would run it. Everything the app saves is lists / vectors / data frames.
+plain_data <- function(x) {
+  if (is.null(x)) return(TRUE)
+  t <- typeof(x)
+  if (!t %in% c("logical", "integer", "double", "complex", "character", "raw", "list")) return(FALSE)
+  a <- attributes(x); if (length(a) && !all(vapply(a, plain_data, TRUE))) return(FALSE)
+  if (t == "list") all(vapply(x, plain_data, TRUE)) else TRUE
+}
+read_rds_data <- function(f) { x <- readRDS(f)
+  if (!plain_data(x)) stop(basename(f), " holds code or environments, not plain data: not loaded."); x }
+# CSV outputs opened in Excel: a text cell starting = + @ tab CR, or - not followed by a number, is quoted with ' so it
+# shows as text instead of running as a formula (population / marker / file names come from FCS files and users)
+csv_q <- function(v) { i <- grepl("^([=+@\t\r]|-(?![0-9.]))", v, perl = TRUE); v[i] <- paste0("'", v[i]); v }
+csv_cells <- function(d, skip = c("geom", "quad"), header = FALSE) { if (is.null(d)) return(d)   # header: column names too (wide tables: population names)
+  for (k in setdiff(names(d)[vapply(d, is.character, TRUE)], skip)) d[[k]] <- csv_q(d[[k]])
+  if (header) names(d) <- csv_q(names(d))
+  d }
+# per-file cache / label file name: readable stem + 8 hex of the md5 of rel ("A 1.fcs" and "A_1.fcs" differ)
+file_key <- function(rel) vapply(rel, function(r) { f <- tempfile(); on.exit(unlink(f)); writeBin(charToRaw(enc2utf8(r)), f)
+  paste0(gsub("[/ ]+", "_", sub("[.]fcs$", "", r)), "_", substr(unname(tools::md5sum(f)), 1, 8)) }, "", USE.NAMES = FALSE)
+
+# ---- experiment ----------------------------------------------------------------------------------------------
+read_panel <- function(dir) {   # marker -> channel, from the control file AutoSpectral used, else from the FCS itself
+  if (!is_autospectral(dir)) return(fcs_panel(list_samples(dir)$path[1]))
+  cf <- read.csv(file.path(dir, "_AutoSpectral_QC/fcs_control_file.csv"))
+  cf$marker[is.na(cf$marker)] <- ""
+  if (!is.null(cf$is.viability)) cf$marker[cf$marker == "" & cf$is.viability %in% c(TRUE, "TRUE")] <- "Viability"   # viability controls often have no marker
+  cf <- cf[cf$fluorophore != "" & cf$marker != "", ]
+  ch <- setNames(paste0(cf$fluorophore, "-A"), cf$marker); label_viability(ch[!duplicated(names(ch))])
+}
+# FALSE = a folder of FCS files unmixed in SpectroFlo (exported from the Aurora), not this app's output
+is_autospectral <- function(dir) file.exists(file.path(dir, "_AutoSpectral_QC/fcs_control_file.csv"))
+# SpectroFlo-unmixed FCS: $PnN = fluorophore channel, $PnS = marker. Unlabelled channels (scatter, AF-A) are left out.
+fcs_panel <- function(f) {
+  if (is.na(f)) stop("No sample FCS files found under this folder.")
+  if (!HAVE_FLOWCORE) stop("Reading marker names from SpectroFlo FCS files needs flowCore (installed at app start).")
+  p <- pData(parameters(read.FCS(f, which.lines = 1, transformation = FALSE, truncate_max_range = FALSE)))
+  p <- p[grepl("-A$", p$name) & !p$name %in% SCATTER & !is.na(p$desc) & nzchar(trimws(p$desc)), ]
+  if (!nrow(p)) stop("No marker names ($PnS) in ", basename(f), ". Label the channels in SpectroFlo before exporting.")
+  ch <- setNames(as.character(p$name), trimws(p$desc)); label_viability(ch[!duplicated(names(ch))])
+}
+# The gating steps look for a marker called "Viability". Controls from a SpectroFlo library call it e.g. "LD", so
+# rename the viability dye's marker (by its marker name or its dye) when nothing is called "Viability" yet.
+label_viability <- function(panel) {   # panel: marker -> channel ("<dye>-A")
+  if (!length(panel) || "Viability" %in% names(panel)) return(panel)
+  m  <- toupper(gsub("[^A-Za-z0-9]", "", names(panel)))
+  fl <- toupper(gsub("[^A-Za-z0-9]", "", sub("-A$", "", panel)))
+  v <- m %in% c("LD", "LIVEDEAD", "VIABILITY", "VIA", "LIVE", "DEAD", "FVS", "VIABILITYDYE") |
+       grepl("LIVEDEAD|ZOMBIE|VIABILITY|VIAKROME|GHOSTDYE|LIVEORDYE|7AAD|DAPI|PROPIDIUM|SYTOX", fl)
+  if (any(v)) names(panel)[which(v)[1]] <- "Viability"
+  panel
+}
+# unmixed files to gate. Unstained = "unstain" in the name ("US" often means unstimulated, a stained well). A well
+# recorded more than once counts once: only its last recording (earlier_recording).
+list_samples <- function(dir) {
+  f <- list.files(dir, "\\.fcs$", recursive = TRUE, full.names = TRUE, ignore.case = TRUE)   # Aurora exports can be .FCS
+  rel <- substring(f, nchar(dir) + 2)   # plain prefix: () or + in paths are fine
+  k <- !grepl("_AutoSpectral_QC|_gating|controls_used", rel) & (dirname(f) != dir | !is_autospectral(dir)) &   # SpectroFlo exports are often flat
+       !grepl("Beads|Water|cell control", basename(f), ignore.case = TRUE)
+  f <- f[k]; rel <- rel[k]; k <- !earlier_recording(rel)
+  data.frame(path = f[k], rel = rel[k], unstained = grepl("unstain", basename(f[k]), ignore.case = TRUE), batch = rep(NA_character_, sum(k)))
+}
+
+# ---- study: several unmixed experiments (batches) gated as one -----------------------------------------------
+# A study folder holds study.csv (columns batch, dir: one row per unmixed experiment folder) and its own _gating/.
+# Files are keyed "<batch>/<rel in that batch>", so per-file overrides, caches and outputs work as for one experiment;
+# "<batch>/" (trailing slash) stands for the batch's pooled stained files. Gate positions are layered:
+# study (st$gates, st$geom) <- batch (st$gate_batch[[b]], st$geom_batch[[b]]) <- file (st$overrides, st$geom_override).
+STUDY_FILE <- "study.csv"
+is_study <- function(dir) file.exists(file.path(dir, STUDY_FILE))
+read_study <- function(dir) { b <- read.csv(file.path(dir, STUDY_FILE), colClasses = "character"); b[nzchar(b$batch), c("batch", "dir")] }
+new_study <- function(dir) if (!is_study(dir)) write.csv(data.frame(batch = character(), dir = character()), file.path(dir, STUDY_FILE), row.names = FALSE)
+add_batch <- function(dir, bdir) {   # -> the new batch's name: folder name without "_AutoSpectral", made unique
+  b <- read_study(dir); bdir <- sub("/+$", "", normalizePath(bdir))
+  if (bdir %in% b$dir) stop("That folder is already batch ", b$batch[b$dir == bdir], ".")
+  nm <- gsub("[^A-Za-z0-9_.-]+", "_", sub("_AutoSpectral$", "", basename(bdir))); n0 <- nm; k <- 1
+  while (nm %in% b$batch) { k <- k + 1; nm <- paste0(n0, "_", k) }
+  write.csv(rbind(b, data.frame(batch = nm, dir = bdir)), file.path(dir, STUDY_FILE), row.names = FALSE); nm
+}
+study_samples <- function(b) do.call(rbind, lapply(seq_len(nrow(b)), function(i) {
+  s <- list_samples(b$dir[i]); if (nrow(s)) { s$rel <- paste0(b$batch[i], "/", s$rel); s$batch <- b$batch[i] }; s }))
+is_brel <- function(rel) length(rel) == 1 && endsWith(rel, "/")   # "<batch>/" = a batch's pooled files
+batch_of <- function(rel) if (length(rel) && nzchar(rel)) sub("/.*", "", rel)
+# where rel's own gates live in st: c(field, key). kind "gates" = debris / singlet / live, "geom" = gating tree
+own_slot <- function(rel, kind) if (is_brel(rel)) c(c(gates = "gate_batch", geom = "geom_batch")[[kind]], batch_of(rel)) else
+  c(c(gates = "overrides", geom = "geom_override")[[kind]], rel)
+# batch b's own gates become the study's (gids: tree gates of the open strategy; steps: debris / singlet / live)
+promote_batch <- function(st, b, gids = character(), steps = character()) {
+  g <- st$geom_batch[[b]][intersect(gids, names(st$geom_batch[[b]]))]; s <- st$gate_batch[[b]][intersect(steps, names(st$gate_batch[[b]]))]
+  st$geom[names(g)] <- g; st$gates[names(s)] <- s
+  if (length(g)) st$geom_batch[[b]][names(g)] <- NULL
+  if (length(s)) st$gate_batch[[b]][names(s)] <- NULL
+  st
+}
+# an experiment's own state.rds -> the start of a study whose batch b is that experiment: file keys get "b/" in front
+prefix_rels <- function(st, b) {
+  pf <- function(l) if (length(l)) setNames(l, paste0(b, "/", names(l))) else l
+  ps <- function(v) ifelse(nzchar(v), paste0(b, "/", v), v)
+  fx <- function(s) { s$geom_override <- pf(s$geom_override)
+    if (length(s$layout)) s$layout$sample <- ps(s$layout$sample)
+    if (length(s$figs)) s$figs <- lapply(s$figs, function(F) { F$panels <- lapply(F$panels, function(p) { if (!is.null(p$sample)) p$sample <- ps(p$sample)
+      p$layers <- lapply(p$layers, function(l) { if (!is.null(l$sample)) l$sample <- ps(l$sample); l }); p }); F }); s }
+  st <- fx(st); st$overrides <- pf(st$overrides)   # NULL stays NULL: st$strat would partial-match an empty st$strats
+  if (length(st$strats)) st$strats <- lapply(st$strats, function(s) if (length(s)) fx(s) else s)
+  st$unstained_raw <- NULL; st   # rebuilt from every batch's unstained files
+}
+# TRUE for a file that is an earlier recording of a well recorded again later: same folder and name, older time
+# stamp (SpectroFlo names files <name>_YYYY_MM_DD_HH_MM_SS.fcs; this app's unmixed copies add " AutoSpectral").
+# Same function in unmix_engine.R.
+earlier_recording <- function(rel) {
+  stamp <- "_([0-9]{4}(_[0-9]{2}){5})( AutoSpectral)?\\.fcs$"
+  has <- grepl(stamp, rel, ignore.case = TRUE)
+  key <- ifelse(has, sub(stamp, "", rel, ignore.case = TRUE), rel)
+  when <- ifelse(has, sub(paste0(".*", stamp), "\\1", rel, ignore.case = TRUE), "")
+  o <- order(key, when, decreasing = TRUE); out <- logical(length(rel)); out[o] <- duplicated(key[o])
+  out & has
+}
+read_raw <- function(f) if (HAVE_FLOWCORE) exprs(read.FCS(f, transformation = FALSE, truncate_max_range = FALSE)) else
+  AutoSpectral::readFCS(f)
+# nearest Unstained: same folder, else parent folders, else any in the experiment
+find_unstained <- function(f, s, dir) {
+  u <- s$path[s$unstained]; d <- dirname(f)
+  repeat { k <- u[dirname(u) == d]; if (length(k)) return(k[1]); if (d == dir || d == dirname(d)) return(u[1]); d <- dirname(d) }
+}
+# files pooled into the concatenated sample: fully stained only. Unstained and FMO wells differ spectrally / lack a
+# marker and would add false populations to it; they are still gated (same gates) and can be shown on their own.
+merge_set <- function(s) s[!s$unstained & !grepl("FMO", basename(s$rel), ignore.case = TRUE), ]
+# Concatenated sample, tagged with file index: every event with on-scale scatter from every
+# file in s. More than `cap` in total: down-sampled to cap, an equal share per file (a file with fewer events than
+# its share gives all of them, the rest of its share goes to the others). cols: columns kept (NULL = all).
+# attr "files" = rel paths used, "cap" = cap, "total" = events in those files, "stamp" = their sizes and times
+# (file_stamp), so a folder unmixed again into the same place is concatenated again.
+# cached: a function(i) giving file i's 50k subsample (file_sub), used for a study, so adding a batch reads only its files
+merge_sample <- function(s, cap = MERGE_CAP, cols = NULL, progress = function(i, n, f) NULL, cached = NULL) {
+  n <- vapply(s$path, fcs_events, 0); if (!is.null(cached)) n <- pmin(n, 5e4); k <- fair_share(n, cap)
+  one <- function(i) { if (is.null(cached)) return(file_events(s$path[i], k[i], cols))
+    x <- cached(i); if (!is.null(cols)) x <- x[, intersect(cols, colnames(x)), drop = FALSE]; x[sort(sample(nrow(x), min(k[i], nrow(x)))), , drop = FALSE] }
+  out <- lapply(seq_len(nrow(s)), function(i) { progress(i, nrow(s), s$rel[i]); cbind(one(i), .file = i) })
+  structure(do.call(rbind, out), files = s$rel, cap = cap, total = sum(n), stamp = file_stamp(s$path))
+}
+file_stamp <- function(f) paste(file.size(f), as.numeric(file.mtime(f)))   # changes when a file is written again
+# _gating/merged.rds: the concatenated sample stored as 4-byte floats (the precision of the FCS files), half the size
+save_merged <- function(M, f) saveRDS(list(v = writeBin(as.vector(M), raw(), size = 4), dim = dim(M), dimnames = dimnames(M),
+                                           files = attr(M, "files"), cap = attr(M, "cap"), total = attr(M, "total"), stamp = attr(M, "stamp")), f, compress = FALSE)
+load_merged <- function(f) {   # NULL if unreadable; a plain matrix from an older version is returned as it is (and rebuilt)
+  r <- tryCatch(read_rds_data(f), error = function(e) NULL); if (!is.list(r) || is.null(r$v)) return(r)
+  structure(matrix(readBin(r$v, "double", prod(r$dim), size = 4), r$dim[1], r$dim[2], dimnames = r$dimnames),
+            files = r$files, cap = r$cap, total = r$total, stamp = r$stamp)
+}
+# events to take from each file: all of them if the total fits in cap, else equal shares (see merge_sample)
+fair_share <- function(n, cap) {
+  if (sum(n) <= cap) return(n)
+  k <- numeric(length(n)); open <- seq_along(n); left <- cap
+  repeat {
+    q <- floor(left / length(open)); small <- open[n[open] <= q]
+    if (!length(small)) { k[open] <- q; return(k) }
+    k[small] <- n[small]; left <- left - sum(n[small]); open <- setdiff(open, small)
+  }
+}
+# events in an FCS file, from $TOT in its TEXT segment (reads the header only); reads the whole file if that fails
+fcs_events <- function(f) {
+  tot <- function() {
+    con <- file(f, "rb"); on.exit(close(con))
+    h <- rawToChar(readBin(con, "raw", 58)); b <- as.numeric(substr(h, 11, 18)); e <- as.numeric(substr(h, 19, 26))
+    seek(con, b); txt <- rawToChar(readBin(con, "raw", e - b + 1))
+    d <- gsub("([][{}()+*.^$|?\\\\])", "\\\\\\1", substr(txt, 1, 1))   # the delimiter, escaped for the regex
+    as.numeric(regmatches(txt, regexec(paste0(d, "\\$TOT", d, "\\s*([0-9]+)"), txt, ignore.case = TRUE))[[1]][2])
+  }
+  n <- tryCatch(tot(), error = function(e) NA_real_)
+  if (length(n) == 1 && is.finite(n)) n else nrow(read_raw(f))
+}
+# every event of one file with on-scale scatter, at most n (random, kept in acquisition order); cols as merge_sample
+file_events <- function(f, n = MERGE_CAP, cols = NULL) {
+  x <- read_raw(f); if (!is.null(cols)) x <- x[, intersect(cols, colnames(x)), drop = FALSE]
+  x <- x[x[, "FSC-A"] < SAT & x[, "SSC-A"] < SAT & x[, "FSC-A"] > 0, , drop = FALSE]
+  if (nrow(x) > n) x <- x[sort(sample(nrow(x), n)), , drop = FALSE]
+  x
+}
+
+# 50k-event subsample of one file, cached in <dir>/_gating/sub/ (review grids, per-file editors)
+file_sub <- function(dir, rel, n = 5e4, path = file.path(dir, rel)) {   # path: the FCS file (in a study, inside its batch folder)
+  f <- file.path(dir, "_gating/sub", paste0(file_key(rel), ".rds"))   # older caches (name without the hash) are just rebuilt
+  if (file.exists(f) && file.mtime(f) >= file.mtime(path)) { x <- tryCatch(read_rds_data(f), error = function(e) NULL); if (is.matrix(x)) return(x) }   # cached unless the file was unmixed again
+  x <- read_raw(path); x <- x[x[, "FSC-A"] < SAT & x[, "SSC-A"] < SAT & x[, "FSC-A"] > 0, , drop = FALSE]
+  x <- x[sample(nrow(x), min(n, nrow(x))), , drop = FALSE]
+  dir.create(dirname(f), showWarnings = FALSE); saveRDS(x, f); x
+}
+
+# unstained reference: events right of the debris valley, up to n per unstained file (raw; transformed on use)
+unstained_raw <- function(s, n = 20000) {
+  u <- s$path[s$unstained]
+  setNames(lapply(u, function(f) { x <- read_raw(f); x <- x[x[, "FSC-A"] < SAT & x[, "SSC-A"] < SAT & x[, "FSC-A"] > 0, , drop = FALSE]
+    x <- x[in_gate(x, suggest_debris(x), list()), , drop = FALSE]; x[sample(nrow(x), min(n, nrow(x))), , drop = FALSE] }), u)
+}
+
+# ---- post-unmixing compensation -----------------------------------------------------------------------------
+# AutoSpectral leaves small residual spill. K (panel channels x panel channels, 0 = AutoSpectral as is):
+# corrected[, i] = raw[, i] + sum_j raw[, j] * K[j, i], i.e. K[j, i] = fraction of channel j added to channel i.
+empty_comp <- function(ch) matrix(0, length(ch), length(ch), dimnames = list(ch, ch))
+apply_comp <- function(x, K) { if (is.null(K) || !any(K != 0)) return(x); ch <- rownames(K); x[, ch] <- x[, ch] + x[, ch] %*% K; x }
+comp_of <- function(st) if (!isFALSE(st$comp_on)) st$comp   # NULL = correction switched off
+write_comp <- function(st, dir) { K <- st$comp; dimnames(K) <- list(names(st$panel)[match(rownames(K), st$panel)], names(st$panel)[match(colnames(K), st$panel)])
+  write.csv(K, file.path(dir, "_gating/postcomp.csv")) }   # rows = from (spills), columns = into (corrected)
+# edited pairs (a pair = both directions between two channels) and the largest |k|; 0 / 0 when nothing is set
+comp_summary <- function(K) { if (is.null(K) || !length(K)) return(list(pairs = 0L, max = 0))
+  nz <- K != 0 | t(K != 0); list(pairs = sum(nz[upper.tri(nz)]), max = max(abs(K))) }
+COMP_STRONG <- 0.05   # |k| above this: a large edit, almost certainly a wrong spectrum rather than residual spill
+
+# ---- transforms ----------------------------------------------------------------------------------------------
+tf <- function(v, var, cof) if (var %in% SCATTER) log10(pmax(v, 1e3)) else asinh(v / cof[[var]])
+suggest_cofactor <- function(us, ch) {   # 3 x robust SD of the unstained, snapped to the offered grid
+  c3 <- pmax(3 * apply(us[, ch, drop = FALSE], 2, mad, na.rm = TRUE), 100); names(c3) <- ch   # cofactors are keyed by channel
+  c3[!is.finite(c3)] <- 3000   # no usable unstained events for a channel: a middle cofactor
+  vapply(c3, function(v) COFACTORS[which.min(abs(log(COFACTORS / v)))], 0)
+}
+# ur: unstained events per file, grp: each file's batch. Suggested per batch, then the widest per channel: too small a
+# cofactor splits a broad negative into two false populations, too large only squashes dim positives a little.
+suggest_widest <- function(ur, grp, ch) do.call(pmax, lapply(split(ur, grp), function(u) suggest_cofactor(do.call(rbind, u), ch)))
+
+# ---- densities -----------------------------------------------------------------------------------------------
+peaks <- function(v, minh = 0.05) {
+  d <- density(v, n = 512, adjust = 1.5)
+  pk <- which(diff(sign(diff(d$y))) == -2) + 1; list(d = d, pk = pk[d$y[pk] >= minh * max(d$y)])
+}
+# valley between the negative peak (nearest neg0) and a positive peak >= 1 unit above it: the tallest such peak
+# (pick = "tallest"), the first one ("first": CD45, keeps CD45-dim granulocytes), or the brightest one ("last":
+# valley just below it, e.g. CD14 monocytes above CD14-dim granulocytes). NA if unimodal (or, for "first", no peak within 1.5 of neg0).
+valley <- function(v, neg0 = 0, pick = "tallest") {
+  v <- v[is.finite(v)]; if (length(v) > 5e4) v <- sample(v, 5e4); if (length(v) < 50) return(NA)
+  p <- peaks(v); px <- p$d$x[p$pk]; if (length(px) < 2) return(NA)
+  n <- which.min(abs(px - neg0))
+  if (pick == "first" && abs(px[n] - neg0) > 1.5) return(NA)   # CD45 after debris removal: may be no negative population
+  up <- which(px >= px[n] + 1); if (!length(up)) return(NA)
+  q <- switch(pick, first = up[1], last = up[length(up)], up[which.max(p$d$y[p$pk[up]])])
+  lo <- if (pick == "last") max(which(px < px[q] - 1), n) else n   # "last": from the nearest peak >= 1 unit below it
+  i <- p$pk[lo]:p$pk[q]; p$d$x[i][which.min(p$d$y[i])]
+}
+# per-bin modal y over 20 quantile bins of x (sel): returns bin centres and modes, used to draw trend-following gates
+bin_modes <- function(y, x, sel) {
+  br <- unique(quantile(x[sel], 0:20 / 20)); bin <- cut(x[sel], br, include.lowest = TRUE)
+  md <- tapply(y[sel], bin, function(v) if (length(v) > 10) { d <- density(v); d$x[which.max(d$y)] } else median(v))
+  b <- data.frame(x = (head(br, -1) + br[-1]) / 2, mode = as.numeric(md))[!is.na(md), ]
+  r <- range(x[sel]); r <- r + c(-.05, .05) * diff(r)   # pad to the data extremes so gates built on it don't clip them
+  rbind(data.frame(x = r[1], mode = b$mode[1]), b, data.frame(x = r[2], mode = b$mode[nrow(b)]))
+}
+
+# ---- polygons ------------------------------------------------------------------------------------------------
+# gate = list(x, y = vertices, xvar, yvar); coordinates are in transformed space (log10 scatter, asinh markers)
+# ray casting. Only points inside the gate's bounding box are tested, sorted by y, so each edge tests just the points
+# level with it: cost grows with the number of points, not points x vertices (a freehand polygon on 500k events).
+pip <- function(px, py, g) {
+  inside <- logical(length(px)); n <- length(g$x); if (n < 3) return(inside)
+  k <- which(px >= min(g$x) & px <= max(g$x) & py >= min(g$y) & py <= max(g$y)); if (!length(k)) return(inside)
+  if (n <= 8) {                                                    # few vertices: every point against every edge
+    xs <- px[k]; ys <- py[k]; hit <- logical(length(k)); j <- n
+    for (i in seq_len(n)) {
+      xi <- g$x[i]; yi <- g$y[i]; xj <- g$x[j]; yj <- g$y[j]; j <- i
+      hit <- xor(hit, ((yi > ys) != (yj > ys)) & (xs < (xj - xi) * (ys - yi) / (yj - yi) + xi))
+    }
+    inside[k] <- hit; return(inside)
+  }
+  k <- k[order(py[k])]; ys <- py[k]; xs <- px[k]; hit <- logical(length(k)); j <- n
+  for (i in seq_len(n)) {
+    xi <- g$x[i]; yi <- g$y[i]; xj <- g$x[j]; yj <- g$y[j]; j <- i
+    if (yi == yj) next                                             # horizontal edge: never crossed
+    s <- findInterval(min(yi, yj), ys, left.open = TRUE) + 1; e <- findInterval(max(yi, yj), ys, left.open = TRUE)
+    if (e < s) next                                                # points with min(yi, yj) <= y < max(yi, yj): s..e
+    r <- s:e; hit[r] <- xor(hit[r], xs[r] < (xj - xi) * (ys[r] - yi) / (yj - yi) + xi)
+  }
+  inside[k] <- hit; inside
+}
+in_gate <- function(x, g, cof) pip(tf(x[, g$xvar], g$xvar, cof), tf(x[, g$yvar], g$yvar, cof), g)
+
+suggest_debris <- function(x) {   # FSC-A/SSC-A: everything right of the FSC valley
+  lf <- log10(pmax(x[, "FSC-A"], 1e3)); ls <- log10(pmax(x[, "SSC-A"], 1e3))
+  d <- density(lf, n = 1024, adjust = 0.7); i <- d$x >= DEBRIS_WIN[1] & d$x <= DEBRIS_WIN[2]; cx <- d$x[i][which.min(d$y[i])]
+  list(x = c(cx, 6.65, 6.65, cx), y = c(min(ls), min(ls), 6.65, 6.65), xvar = "FSC-A", yvar = "SSC-A")
+}
+suggest_singlet <- function(x, keep) {   # FSC-A/FSC-H band: bin mode of log(H/A) +/- 4 SD of the upper (doublet-free) half
+  la <- log10(pmax(x[, "FSC-A"], 1e3)); r <- log10(pmax(x[, "FSC-H"], 1e3)) - la
+  # Doublets sit ~log10(2) = 0.3 below singlets in log(H/A). The singlet ratio is the highest-ratio density peak holding
+  # >= 20% of the tallest; bin modes are taken only from events above it - 0.15, so bins where doublets outnumber
+  # singlets (high FSC-A) still follow the singlets.
+  d <- density(r[keep], n = 512); pk <- which(diff(sign(diff(d$y))) == -2) + 1; pk <- pk[d$y[pk] >= .2 * max(d$y)]
+  sm <- if (length(pk)) d$x[max(pk)] else d$x[which.max(d$y)]; s1 <- keep & r >= sm - .15
+  b <- bin_modes(r, la, if (sum(s1) >= 200) s1 else keep); res <- r[keep] - approx(b$x, b$mode, la[keep], rule = 2)$y
+  k <- 4 * sqrt(mean(res[res > 0]^2)); lo <- b$mode - k; hi <- b$mode + k
+  list(x = c(b$x, rev(b$x)), y = c(b$x + lo, rev(b$x + hi)), xvar = "FSC-A", yvar = "FSC-H")
+}
+# LIVE/DEAD: vertical cut on LD (drawn against any yvar: CD3 by default, or SSC-A). Live = the tallest LD peak; dead
+# cells are brighter. Cut at the first valley right of it, else at its shoulder (5-day cultures: dead cells are a
+# shoulder, not a peak), else keep everything (fresh blood: different cell types sit at different LD, none dead).
+dead_cut <- function(v) {
+  d <- density(v, n = 512, adjust = 1); y <- d$y; ip <- which.max(y); f1 <- c(diff(y), 0)
+  ja <- (ip + 1):length(y); if (length(ja) < 3) return(NA)
+  # valley search over the whole right side, including an empty gap between well-separated live and dead peaks
+  for (k in ja[which(f1[ja - 1] < 0 & f1[ja] >= 0)]) {   # valley, counted only if a real peak (>= 2% of live height, >= 1% of events, >= 1.05x the dip) follows
+    up <- k:length(y); top <- max(y[up[cumsum(c(0, diff(y[up])) < 0) == 0]])
+    if (top >= .02 * y[ip] && top >= 1.05 * y[k] && mean(v > d$x[k]) >= .01) {   # a peak >= 2% of live holding >= 1% of events; in a flat empty gap, cut midway along the lowest stretch
+      g <- (ip + 1):k; lo <- g[y[g] <= min(y[g]) + .01 * y[ip]]; return(d$x[round(mean(range(lo)))])
+    }
+  }
+  j <- ja[y[ja] >= .02 * y[ip]]; if (length(j) < 3) return(NA)   # shoulder search: only where there is density
+  j <- j[j > j[which.min(f1[j])]]                     # shoulder: past the steepest descent, the slope flattens again
+  sh <- j[which(diff(sign(diff(f1[j]))) == -2) + 1]
+  sh <- sh[f1[sh] > .3 * min(f1) & y[sh] >= .05 * y[ip]]
+  sh <- sh[vapply(sh, function(k) min(f1[j[j > k]], 0) <= f1[k] + .2 * min(f1), TRUE)]   # ...and steepens again (a Gaussian tail never does)
+  if (length(sh)) d$x[sh[1]] else NA
+}
+suggest_live <- function(x, keep, cof, ldvar, yvar = "SSC-A") {
+  ld <- tf(x[keep, ldvar], ldvar, cof); ct <- dead_cut(ld); if (is.na(ct)) ct <- max(ld) + 1
+  lo <- min(ld) - 1; list(x = c(lo, ct, ct, lo), y = c(-100, -100, 100, 100), xvar = ldvar, yvar = yvar)
+}
+
+# ---- gating tree ----------------------------------------------------------------------------------------------
+# st$tree: one row per population, parents before children:
+#   population, parent ("Live" or an earlier population), x, y (axes: panel marker or FSC-A / FSC-H / SSC-A / SSC-H),
+#   shape (rect | poly | quad), quad (quadrant children: "++", "+-", "-+", "--" = side of x then y), gid (gate id;
+#   the four children of one quadrant share it).
+# Geometry per gid, in transformed units: rect list(x0, x1, y0, y1) (+-Inf = unbounded), poly list(x, y), quad
+# list(cx, cy). st$geom = merged gates (every file); st$geom_override[[file]][[gid]] = that file only.
+TREE_COLS <- c("population", "parent", "x", "y", "shape", "quad", "gid")
+empty_tree <- function() data.frame(matrix(character(), 0, length(TREE_COLS), dimnames = list(NULL, TREE_COLS)))
+axis_val <- function(x, v, st) if (v %in% SCATTER) log10(pmax(x[, v], 1e3)) else asinh(x[, st$panel[[v]]] / st$cof[[st$panel[[v]]]])
+layer <- function(r, o) { if (length(o)) r[names(o)] <- o; r }   # gates of a lower level replace those above
+geom_for <- function(st, rel = NULL) if (is.null(rel)) st$geom else layer(layer(st$geom, st$geom_batch[[batch_of(rel)]]), st$geom_override[[rel]])
+descendants <- function(t, p) { k <- t$population[t$parent %in% p]; if (length(k)) c(k, descendants(t, k)) else character() }
+new_gid <- function(t) paste0("g", max(c(0, suppressWarnings(as.integer(sub("^g", "", t$gid)))), na.rm = TRUE) + 1)
+# copy populations `pops`, each with everything gated below it, to under `to`: new gates on the same axes, same shape and
+# position (the all-files gate; per-file overrides stay with the originals). The source parent's name in a copied name is
+# swapped for `to` ("MET+ CD8+" from CD8+ onto CD4+ -> "MET+ CD4+"), else " in <to>" is added; clashes get " 2", " 3"...
+copy_gates <- function(st, pops, to) {
+  t <- st$tree; pops <- setdiff(intersect(pops, t$population), to); pops <- pops[!pops %in% descendants(t, pops)]
+  r <- t[t$population %in% c(pops, descendants(t, pops)), ]   # tree order: parents first
+  nm <- r$population; if (to != "Live") for (s in setdiff(t$parent[t$population %in% pops], "Live"))   # whole words only: "CD4T" keeps its T
+    nm <- gsub(paste0("(?<!\\S)", gsub("([][{}()+*^$|\\\\?.])", "\\\\\\1", s), "(?!\\S)"), to, nm, perl = TRUE)
+  nm <- ifelse(nm == r$population, paste(r$population, "in", to), nm)
+  for (i in seq_along(nm)) { b <- nm[i]; k <- 1; while (nm[i] %in% c("Live", t$population, nm[seq_len(i - 1)])) { k <- k + 1; nm[i] <- paste(b, k) } }
+  ng <- character()   # one new gid per copied gate (a quadrant's children keep sharing one)
+  for (gd in unique(r$gid)) { ng[gd] <- new_gid(data.frame(gid = c(t$gid, ng))); st$geom[[ng[[gd]]]] <- st$geom[[gd]] }
+  r$parent <- unname(ifelse(r$population %in% pops, to, setNames(nm, r$population)[r$parent])); r$gid <- unname(ng[r$gid])
+  for (i in seq_len(nrow(r))) if (!is.null(st$axes[[r$population[i]]])) st$axes[[nm[i]]] <- st$axes[[r$population[i]]]
+  r$population <- nm; st$tree <- rbind(t, r); list(st = st, new = nm)
+}
+in_shape <- function(xv, yv, shape, q, gm) switch(shape,
+  rect = xv >= gm$x0 & xv <= gm$x1 & yv >= gm$y0 & yv <= gm$y1,
+  poly = pip(xv, yv, gm),
+  quad = (xv > gm$cx) == (substr(q, 1, 1) == "+") & (yv > gm$cy) == (substr(q, 2, 2) == "+"))
+# a gate with X and Y swapped (for a plot drawn with the axes flipped); its own inverse. Quadrant names: rev_quad
+tgeom <- function(shape, gm) switch(shape, rect = list(x0 = gm$y0, x1 = gm$y1, y0 = gm$x0, y1 = gm$x1),
+                                    poly = list(x = gm$y, y = gm$x), quad = list(cx = gm$cy, cy = gm$cx))
+rev_quad <- function(q) ifelse(nchar(q) == 2, paste0(substr(q, 2, 2), substr(q, 1, 1)), q)
+# new cofactor for channel ch: every gate drawn on it is moved so it keeps the same raw-intensity edges
+# (u -> asinh(old * sinh(u) / new)). Polygon edges between vertices are straight in the new scale, so a polygon
+# changes very slightly; rectangles and quadrants keep exactly the same events.
+recof <- function(st, ch, new) {
+  old <- st$cof[[ch]]; if (isTRUE(all.equal(old, new))) return(st)
+  f <- function(u) asinh(old * sinh(u) / new)
+  fx <- function(gm, k) { for (n in intersect(names(gm), list(c("x0", "x1", "x", "cx"), c("y0", "y1", "y", "cy"))[[k]])) gm[[n]] <- f(gm[[n]]); gm }
+  t <- st$tree; mk <- names(st$panel)[st$panel == ch]
+  for (k in 1:2) for (gid in unique(t$gid[t[[c("x", "y")[k]]] %in% mk])) {
+    if (!is.null(st$geom[[gid]])) st$geom[[gid]] <- fx(st$geom[[gid]], k)
+    for (r in names(st$geom_override)) if (!is.null(st$geom_override[[r]][[gid]])) st$geom_override[[r]][[gid]] <- fx(st$geom_override[[r]][[gid]], k)
+    for (b in names(st$geom_batch)) if (!is.null(st$geom_batch[[b]][[gid]])) st$geom_batch[[b]][[gid]] <- fx(st$geom_batch[[b]][[gid]], k)
+  }
+  sg <- function(gt) { if (identical(gt$xvar, ch)) gt$x <- f(gt$x); if (identical(gt$yvar, ch)) gt$y <- f(gt$y); gt }   # debris / singlet / live
+  st$gates <- lapply(st$gates, function(gt) if (is.list(gt)) sg(gt) else gt)
+  for (r in names(st$overrides)) st$overrides[[r]] <- lapply(st$overrides[[r]], function(gt) if (is.list(gt)) sg(gt) else gt)
+  for (b in names(st$gate_batch)) st$gate_batch[[b]] <- lapply(st$gate_batch[[b]], function(gt) if (is.list(gt)) sg(gt) else gt)
+  st$cof[[ch]] <- new; st
+}
+
+# x: raw matrix of Live events -> logical matrix, one column per population
+gate_tree <- function(x, t, geom, st) {
+  M <- matrix(FALSE, nrow(x), nrow(t), dimnames = list(NULL, t$population)); cache <- list()
+  v <- function(a) { if (is.null(cache[[a]])) cache[[a]] <<- axis_val(x, a, st); cache[[a]] }
+  for (i in seq_len(nrow(t))) {
+    gm <- geom[[t$gid[i]]]; if (is.null(gm)) next
+    if (t$parent[i] == "Live") { M[, i] <- in_shape(v(t$x[i]), v(t$y[i]), t$shape[i], t$quad[i], gm); next }
+    k <- which(M[, t$parent[i]])                                    # only the parent's events are tested
+    if (length(k)) M[k, i] <- in_shape(v(t$x[i])[k], v(t$y[i])[k], t$shape[i], t$quad[i], gm)
+  }
+  M
+}
+# quadrant centre at the density valley of each axis (median if unimodal)
+suggest_quad <- function(xv, yv) {
+  cut <- function(v) { c0 <- valley(v, quantile(v, .05, names = FALSE)); if (is.na(c0)) median(v) else c0 }
+  list(cx = cut(xv), cy = cut(yv))
+}
+
+# geometry <-> text, for templates and gates_used.csv
+geom_str <- function(shape, gm) if (is.null(gm)) "" else switch(shape,   # "": a gate without a position yet
+  rect = paste(signif(c(gm$x0, gm$x1, gm$y0, gm$y1), 5), collapse = ";"),
+  quad = paste(signif(c(gm$cx, gm$cy), 5), collapse = ";"),
+  poly = paste(paste(signif(gm$x, 5), collapse = ","), paste(signif(gm$y, 5), collapse = ","), sep = ";"))
+str_geom <- function(shape, s) { if (is.na(s) || !nzchar(s)) return(NULL); p <- strsplit(s, ";")[[1]]; switch(shape,
+  rect = as.list(setNames(as.numeric(p), c("x0", "x1", "y0", "y1"))),
+  quad = list(cx = as.numeric(p[1]), cy = as.numeric(p[2])),
+  poly = list(x = as.numeric(strsplit(p[1], ",")[[1]]), y = as.numeric(strsplit(p[2], ",")[[1]]))) }
+
+# Template CSV (templates/): TREE_COLS + geom (gate positions from the experiment it was saved from; cofactors
+# differ between experiments, so check every gate). Old templates (xgate / ygate / method, no positions) still load:
+# their rectangles are suggested from density valleys on `x` (merged Live events) by suggest_tree().
+write_template <- function(st, f) {
+  t <- st$tree; t$geom <- vapply(seq_len(nrow(t)), function(i) geom_str(t$shape[i], st$geom[[t$gid[i]]]), "")
+  write.csv(t, f, row.names = FALSE, na = "")
+}
+read_template <- function(f, x, st, us = NULL) {
+  t <- read.csv(f, stringsAsFactors = FALSE, colClasses = "character", na.strings = character()); t[is.na(t)] <- ""
+  t$x <- axis_case(t$x, st$panel); t$y <- axis_case(t$y, st$panel)
+  if ("shape" %in% names(t)) {
+    k <- !duplicated(t$gid)
+    return(list(tree = t[TREE_COLS], geom = setNames(lapply(which(k), function(i) str_geom(t$shape[i], t$geom[i])), t$gid[k])))
+  }
+  t$method[t$method == ""] <- "tallest"
+  r <- suggest_tree(x, t, st, us); gid <- paste0("g", seq_len(nrow(t)))
+  list(tree = data.frame(t[c("population", "parent", "x", "y")], shape = "rect", quad = "", gid = gid),
+       geom = setNames(r[t$population], gid))
+}
+template_axes <- function(f) { t <- read.csv(f, colClasses = "character"); unique(c(t$x, t$y)) }
+# template marker -> this panel's spelling, ignoring case (MET vs met); unmatched names pass through unchanged
+axis_case <- function(v, panel) { n <- c(names(panel), SCATTER); i <- match(tolower(v), tolower(n)); ifelse(is.na(i), v, n[i]) }
+# yesterday's state (tree of rectangles keyed by population) -> current model
+migrate_state <- function(st) {
+  if (is.null(st$tree) || "shape" %in% names(st$tree)) return(st)
+  t <- st$tree; gid <- setNames(paste0("g", seq_len(nrow(t))), t$population)
+  st$tree <- data.frame(t[c("population", "parent", "x", "y")], shape = "rect", quad = "", gid = unname(gid))
+  st$geom <- setNames(st$rects[t$population], gid)
+  st$geom_override <- lapply(st$rect_override, function(o) setNames(o, gid[names(o)]))
+  st$rects <- st$rect_override <- NULL; st
+}
+# gating strategies: alternative trees side by side, on the same scatter / live gates, cofactors and corrections. The open
+# one's fields sit at the top level of st (everything else reads st$tree ...); the others are kept in st$strats[[name]]
+STRAT_KEYS <- c("tree", "geom", "geom_override", "geom_batch", "axes", "layout", "figs", "gs_made")   # layout: old Layout step, kept, not shown
+strat_init <- function(st) { if (is.null(st$strat)) { st$strat <- "Strategy 1"; st$strats <- list(`Strategy 1` = list()) }; st }
+strat_open <- function(st, to, from = to) {   # open strategy `to`; a new one starts as a copy of `from`, or empty (from = NA)
+  st$strats[[st$strat]] <- setNames(lapply(STRAT_KEYS, function(k) st[[k]]), STRAT_KEYS)
+  s <- if (is.na(from)) list(tree = empty_tree(), geom = list(), geom_override = list(), geom_batch = list()) else st$strats[[from]]
+  for (k in STRAT_KEYS) st[k] <- list(s[[k]])
+  st$strats[[to]] <- list(); st$strat <- to; st
+}
+# outputs of the first strategy in _gating (as before strategies existed), of the others in _gating/<name>
+strat_out <- function(dir, st) {
+  d <- file.path(dir, "_gating"); if (!identical(st$strat, names(st$strats)[1])) d <- file.path(d, gsub("[^A-Za-z0-9_-]", "_", st$strat))
+  dir.create(d, showWarnings = FALSE); d }
+# Legacy: suggested rectangles from a structure-only tree (xgate / ygate "+", "-", "" and method per row). A "+"/"-"
+# side is cut at the density valley of that axis on the parent (negative peak located from the unstained); no
+# valley -> unstained 99.5th pct. Populations sharing (parent, axis, method) share the cut, so quadrants line up.
+suggest_tree <- function(x, t, st, us = NULL) {
+  M <- matrix(FALSE, nrow(x), nrow(t), dimnames = list(NULL, t$population)); cuts <- list(); rects <- list()
+  for (i in seq_len(nrow(t))) {
+    par <- if (t$parent[i] == "Live") rep(TRUE, nrow(x)) else M[, t$parent[i]]; p <- t$population[i]
+    edge <- function(a, sgn) {
+      if (sgn == "") return(c(-Inf, Inf))
+      key <- paste(t$parent[i], a, t$method[i], sep = "|")
+      if (is.null(cuts[[key]])) {
+        va <- axis_val(x[par, , drop = FALSE], a, st); ua <- if (!is.null(us) && !(a %in% SCATTER)) axis_val(us, a, st)
+        c0 <- if (length(va) >= 50) valley(va, if (!is.null(ua)) median(ua) else quantile(va, .05, names = FALSE), t$method[i]) else NA
+        if (is.na(c0)) c0 <- if (!is.null(ua)) quantile(ua, .995, names = FALSE) else if (length(va)) median(va) else 0
+        cuts[[key]] <<- c0
+      }
+      if (sgn == "+") c(cuts[[key]], Inf) else c(-Inf, cuts[[key]])
+    }
+    ex <- edge(t$x[i], t$xgate[i]); ey <- edge(t$y[i], t$ygate[i])
+    r <- rects[[p]] <- list(x0 = ex[1], x1 = ex[2], y0 = ey[1], y1 = ey[2])
+    M[, i] <- par & in_shape(axis_val(x, t$x[i], st), axis_val(x, t$y[i], st), "rect", "", r)
+  }
+  rects
+}
+
+# ---- run ------------------------------------------------------------------------------------------------------
+gates_for <- function(st, rel) layer(layer(st$gates, st$gate_batch[[batch_of(rel)]]), st$overrides[[rel]])
+# step-by-step membership for raw matrix x: debris -> singlet -> live
+scatter_steps <- function(x, g, cof) {
+  ok <- x[, "FSC-A"] < SAT & x[, "SSC-A"] < SAT & x[, "FSC-A"] > 0
+  keep <- function(prev, gt) {   # prev & in gate gt, testing only the events still in (prev)
+    k <- which(prev); out <- logical(length(prev))
+    if (length(k)) out[k] <- pip(tf(x[k, gt$xvar], gt$xvar, cof), tf(x[k, gt$yvar], gt$yvar, cof), gt)
+    out
+  }
+  cells <- keep(ok, g$debris); sing <- keep(cells, g$singlet)
+  live <- if (is.null(g$live)) sing else keep(sing, g$live)
+  list(cells = cells, singlets = sing, live = live)
+}
+
+run_gating <- function(dir, st, progress = function(i, n, f) NULL, out = file.path(dir, "_gating"), s = list_samples(dir)) {
+  dir.create(file.path(out, "labels"), recursive = TRUE, showWarnings = FALSE)
+ panel <- st$panel; t <- st$tree; if (is.null(t)) t <- empty_tree()
+  counts <- list(); mfi <- list(); used <- list()
+  for (i in seq_len(nrow(s))) {
+    progress(i, nrow(s), s$rel[i])
+    x <- read_raw(s$path[i]); miss <- panel[!panel %in% colnames(x)]
+    if (length(miss)) stop(s$rel[i], " has no channel for ", paste0(names(miss), " (", miss, ")", collapse = ", "),
+                           ": every file must hold the whole panel. Unmix it with the same controls, or move it out of the folder.")
+    x <- apply_comp(x, comp_of(st)); g <- gates_for(st, s$rel[i]); sc <- scatter_steps(x, g, st$cof)
+    pops <- c(list(all = rep(TRUE, nrow(x))), sc); parent <- c(all = "", cells = "all", singlets = "cells", live = "singlets")
+    if (!s$unstained[i] && nrow(t)) {
+      gm <- geom_for(st, s$rel[i]); M <- gate_tree(x[sc$live, , drop = FALSE], t, gm, st); idx <- which(sc$live)
+      for (p in colnames(M)) { v <- logical(nrow(x)); v[idx[M[, p]]] <- TRUE; pops[[p]] <- v }
+      parent <- c(parent, setNames(sub("^Live$", "live", t$parent), t$population))
+      used[[i]] <- data.frame(file = s$rel[i], t[c("population", "parent", "x", "y", "shape", "quad")],
+                              geom = vapply(seq_len(nrow(t)), function(k) geom_str(t$shape[k], gm[[t$gid[k]]]), ""),
+                              batch_override = t$gid %in% names(st$geom_batch[[batch_of(s$rel[i])]]),
+                              file_override = t$gid %in% names(st$geom_override[[s$rel[i]]]))
+    }
+    n <- sapply(pops, sum); pc <- ifelse(parent[names(pops)] == "", NA, n[parent[names(pops)]])
+    pct <- function(den) { den <- rep_len(den, length(n)); ifelse(is.na(den) | den == 0, NA, round(100 * n / den, 4)) }   # % of a denominator; NA when it is 0
+    counts[[i]] <- data.frame(file = s$rel[i], population = names(pops), parent = parent[names(pops)], count = n, parent_count = pc,
+                              pct_of_parent = pct(pc), pct_of_live = pct(n[["live"]]), pct_of_total = pct(n[["all"]]))
+    mfi[[i]] <- do.call(rbind, lapply(setdiff(names(pops), c("all", "cells", "singlets")), function(p) if (sum(pops[[p]]) >= 20)
+      data.frame(file = s$rel[i], population = p, marker = names(panel), median_raw = apply(x[pops[[p]], panel, drop = FALSE], 2, median))))
+    saveRDS(lapply(pops[-1], which), file.path(out, "labels", paste0(file_key(s$rel[i]), ".rds")))
+  }
+  bt <- function(d) csv_cells(if (!is.null(d) && any(!is.na(s$batch))) cbind(batch = s$batch[match(d$file, s$rel)], d) else d)   # study: batch column first
+  cn <- do.call(rbind, counts); rownames(cn) <- NULL
+  f <- function(n) file.path(out, n); fw <- freq_wide(cn)
+  write.csv(bt(cn), f("counts.csv"), row.names = FALSE)
+  write.csv(csv_cells(bt(fw), header = TRUE), f("frequencies.csv"), row.names = FALSE)   # population names are column headers here
+  write.csv(bt(do.call(rbind, mfi)), f("mfi.csv"), row.names = FALSE)
+  if (length(used)) write.csv(bt(do.call(rbind, used)), f("gates_used.csv"), row.names = FALSE)
+  write.csv(csv_cells(data.frame(marker = names(panel), channel = panel, cofactor = unlist(st$cof[panel]))), f("cofactors.csv"), row.names = FALSE)
+  structure(cn, written = c(f(c("counts.csv", "frequencies.csv", "mfi.csv")), if (length(used)) f("gates_used.csv"), f("cofactors.csv"), f("labels")),
+            freq = fw)
+}
+# counts (long) -> one row per file, one column per population (every one but "all", in first-seen order): % of parent
+freq_wide <- function(cn) { p <- unique(cn$population[cn$population != "all"]); fl <- unique(cn$file)   # NA: not gated in that file (unstained)
+  data.frame(file = fl, setNames(lapply(p, function(q) { r <- cn[cn$population == q, ]; r$pct_of_parent[match(fl, r$file)] }), p),
+             check.names = FALSE, stringsAsFactors = FALSE) }
+
+# ---- plots ---------------------------------------------------------------------------------------------------
+PSEUDO <- colorRampPalette(c("#0000FF", "#00BFFF", "#00FF7F", "#FFFF00", "#FF8C00", "#FF0000"))
+# pseudocolour dot plot: every event a dot coloured by local density, densest drawn last; square plotting region
+# arcsinh axis labelled in raw intensity: major ticks -10^3, 0, 10^3 ... 10^6, minor ticks between
+# lim = plotted range: labels closer than 7% of it to an already-kept one are blanked (0 first, then big decades)
+asinh_ticks <- function(cof, lim) {
+  maj <- c(-10^(5:3), 0, 10^(3:6)); mnr <- c(outer(2:9, 10^(2:5))); mnr <- c(-mnr, mnr)
+  at <- asinh(maj / cof); lab <- c(paste0("-10^", 5:3), "0", paste0("10^", 3:6)); keep <- logical(length(at))
+  for (i in order(maj != 0, -abs(maj))) if (all(abs(at[i] - at[keep]) > .07 * diff(lim))) keep[i] <- TRUE
+  lab[!keep] <- ""; list(at = at, lab = lab, minor = asinh(mnr / cof))
+}
+# logax: TRUE per axis = values are log10 (scatter), labelled 10^k; cof: cofactor per axis = arcsinh axis labelled
+# in raw units (NA = plain); si = label linear axes 0 / 500K / 1M. Events are drawn as an image, each dot `dot` screen
+# pixels wide, so 500,000 events draw as fast as 5,000. cex: unused (old callers).
+# lim = list(x =, y =): fixed plotted ranges; type: "pseudo" (colour = density), "contour" (lines + outlying events)
+# or "dot" (every event black); sq = square plotting region; ppi = raster resolution (default: the device's).
+dens_plot <- function(xv, yv, xl, yl, main = "", n = MERGE_CAP, logax = c(FALSE, FALSE), cex = .3, si = FALSE, cof = c(NA, NA), dot = 1,
+                      lim = list(), type = "pseudo", sq = TRUE, ppi = NULL, ...) {
+  op <- par(pty = if (sq) "s" else "m"); on.exit(par(op))
+  ok <- is.finite(xv) & is.finite(yv); i <- which(ok); if (length(i) > n) i <- sample(i, n)
+  if (length(i) < 10) { plot.new(); title(main); return(invisible()) }
+  x <- xv[i]; y <- yv[i]; own <- any(logax) || si || any(!is.na(cof))
+  plot(lim$x %||% plot_lim(x), lim$y %||% plot_lim(y), type = "n", xlab = xl, ylab = yl, main = main, axes = !own, ...)
+  u <- par("usr"); ppi <- ppi %||% (par("cra")[2] / par("cin")[2]); d <- max(1, round(dot * ppi / 72))   # device pixels per dot
+  nx <- max(1, round(par("pin")[1] * ppi / d)); ny <- max(1, round(par("pin")[2] * ppi / d))
+  ct <- if (type == "contour") contour_overlay(x, y, u)
+  idx <- if (is.null(ct)) dens_index(x, y, u, nx, ny) else dens_index(x[ct$out], y[ct$out], u, nx, ny)
+  col <- if (type == "pseudo") PSEUDO(100)[idx] else ifelse(is.na(idx), NA, "black")
+  rasterImage(as.raster(matrix(col, ny, nx)), u[1], u[3], u[2], u[4], interpolate = FALSE)
+  if (!is.null(ct)) lines(ct$x, ct$y, lwd = .6)
+  if (own) for (k in 1:2) draw_axis(k, logax[k], cof[k], si)
+  box()
+}
+draw_axis <- function(k, logax = FALSE, cof = NA, si = FALSE) {   # axis k (1 = x, 2 = y) of dens_plot / hist_plot
+  lab <- function(v) ifelse(abs(v) >= 1e6, paste0(v / 1e6, "M"), ifelse(abs(v) >= 1e3, paste0(v / 1e3, "K"), v))
+  if (logax) axis(k, 3:7, parse(text = paste0("10^", 3:7)))
+  else if (!is.na(cof)) { t <- asinh_ticks(cof, par("usr")[2 * k - 1:0]); axis(k, t$at, parse(text = ifelse(t$lab == "", "''", t$lab)))
+                          axis(k, t$minor, FALSE, tcl = -.2) }
+  else if (si) { a <- axTicks(k); axis(k, a, lab(a)) } else axis(k)
+}
+# histogram of v (plotted units) over lim as a smooth curve: y = % of its highest point (norm "mode") or events per
+# 1/n of the range ("count"). Events outside lim are left out.
+hist_curve <- function(v, lim, norm = "mode", n = 256) {
+  v <- v[is.finite(v) & v >= lim[1] & v <= lim[2]]; if (length(v) < 2) return(list(x = numeric(), y = numeric()))
+  d <- stats::density(v, bw = diff(lim) / 120, from = lim[1], to = lim[2], n = n)
+  list(x = d$x, y = if (norm == "mode") 100 * d$y / max(d$y) else d$y * length(v) * diff(lim) / n)
+}
+# axis range for a plot: all events, or with many events the 0.01-99.99th percentiles, so a few extreme events don't
+# squash everything else (they are piled on the plot edge)
+plot_lim <- function(v) { v <- v[is.finite(v)]; if (length(v) > 2e4) quantile(v, c(1e-4, 1 - 1e-4), names = FALSE) else range(v) }
+# local 2-D density of each event as a rank in (0, 1]. With many events the density grid spans the 0.05-99.95th
+# percentiles (events outside count as sparse), so outliers don't coarsen it.
+dens_rank <- function(x, y, grid = 256) {
+  r <- function(v) if (length(v) > 1e4) quantile(v, c(5e-4, 1 - 5e-4), names = FALSE) else range(v)
+  rx <- r(x); ry <- r(y); bw <- pmax(c(diff(rx), diff(ry)) / (grid * 150 / 256), 1e-3)
+  z <- KernSmooth::bkde2D(cbind(x, y), bandwidth = bw, gridsize = c(grid, grid), range.x = list(rx + c(-1.5, 1.5) * bw[1], ry + c(-1.5, 1.5) * bw[2]))
+  dz <- z$fhat[cbind(findInterval(x, z$x1, all.inside = TRUE), findInterval(y, z$x2, all.inside = TRUE))]
+  rank(dz, ties.method = "first") / length(dz)
+}
+# contour plot: lines at the densities that 5, 10, 20 ... 90% of the events fall
+# below, drawn over the box lim = c(x0, x1, y0, y1); out = the events below the lowest line (shown as dots)
+contour_overlay <- function(x, y, lim, probs = c(.05, seq(.1, .9, .1)), grid = 200) {
+  ok <- is.finite(x) & is.finite(y); x <- x[ok]; y <- y[ok]; out <- rep(TRUE, length(ok))
+  if (length(x) < 50) return(list(x = numeric(), y = numeric(), out = out))
+  bw <- c(diff(lim[1:2]), diff(lim[3:4])) / 70
+  z <- KernSmooth::bkde2D(cbind(x, y), bandwidth = bw, gridsize = c(grid, grid), range.x = list(lim[1:2], lim[3:4]))
+  dz <- z$fhat[cbind(findInterval(x, z$x1, all.inside = TRUE), findInterval(y, z$x2, all.inside = TRUE))]
+  lv <- unique(quantile(dz, probs, names = FALSE)); cl <- contourLines(z$x1, z$x2, z$fhat, levels = lv)
+  out[ok] <- dz < lv[1]
+  list(x = unlist(lapply(cl, function(l) c(l$x, NA))), y = unlist(lapply(cl, function(l) c(l$y, NA))), out = out)
+}
+# pseudocolour image of events (x, y): the box lim = c(x0, x1, y0, y1) cut into nx x ny cells (one cell =
+# one dot), each holding the colour (index 1-100 into PSEUDO(100); NA = empty) of its densest event, density ranked
+# over all events (blue sparse, red dense). Row 1 = top. Events outside the box go on its edge cells.
+dens_index <- function(x, y, lim, nx, ny) {
+  m <- matrix(NA_integer_, ny, nx); ok <- is.finite(x) & is.finite(y); if (sum(ok) < 2) return(m)
+  x <- x[ok]; y <- y[ok]; ci <- as.integer(ceiling(dens_rank(x, y) * 99) + 1)
+  cx <- pmin(pmax(floor((x - lim[1]) / (lim[2] - lim[1]) * nx), 0), nx - 1)
+  cy <- pmin(pmax(floor((lim[4] - y) / (lim[4] - lim[3]) * ny), 0), ny - 1)
+  o <- order(ci); m[cy[o] + 1 + cx[o] * ny] <- ci[o]   # densest assigned last, so each cell keeps its densest event
+  m
+}
+# colour-index matrix (dens_index) -> PNG file bytes, one pixel per entry, empty entries transparent
+index_png <- function(idx, pal = PSEUDO(100)) {
+  if (requireNamespace("png", quietly = TRUE)) {
+    rgb <- grDevices::col2rgb(pal) / 255; k <- which(!is.na(idx)); a <- array(0, c(dim(idx), 4))
+    for (ch in 1:4) { v <- numeric(length(idx)); v[k] <- if (ch < 4) rgb[ch, idx[k]] else 1; a[, , ch] <- v }
+    return(png::writePNG(a))
+  }
+  f <- tempfile(fileext = ".png"); old <- grDevices::dev.cur()   # no png package: draw it on a bitmap device instead
+  if (requireNamespace("ragg", quietly = TRUE)) ragg::agg_png(f, width = ncol(idx), height = nrow(idx), background = "transparent")
+  else grDevices::png(f, width = ncol(idx), height = nrow(idx), bg = "transparent")
+  op <- par(mar = rep(0, 4)); plot.new(); plot.window(c(0, 1), c(0, 1), xaxs = "i", yaxs = "i")
+  rasterImage(as.raster(matrix(pal[idx], nrow(idx))), 0, 0, 1, 1, interpolate = FALSE); par(op)
+  grDevices::dev.off(); if (old > 1) grDevices::dev.set(old)
+  on.exit(unlink(f)); readBin(f, "raw", file.size(f))
+}
+draw_rect <- function(r, col = "black", lwd = 2) {   # rectangle gate, unbounded sides clipped to the plot
+  u <- par("usr"); rect(max(r$x0, u[1]), max(r$y0, u[3]), min(r$x1, u[2]), min(r$y1, u[4]), border = col, lwd = lwd)
+}
+draw_gate <- function(g, col = "black") if (length(g$x) >= 2) polygon(g$x, g$y, border = col, lwd = 2)
+draw_geom <- function(shape, gm, col = "black") switch(shape, rect = draw_rect(gm, col), poly = draw_gate(gm, col),
+                                                        quad = abline(v = gm$cx, h = gm$cy, col = col, lwd = 2))
+# where to print a gate's label: inside the gate, clamped to the plotted range u = c(x0, x1, y0, y1)
+label_xy <- function(shape, gm, q, u) {
+  cl <- function(v, a, b) min(max(v, a), b); dx <- .04 * (u[2] - u[1]); dy <- .04 * (u[4] - u[3])
+  switch(shape,
+    rect = c(cl(gm$x0, u[1], u[2]) + dx, cl(gm$y1, u[3], u[4]) - dy),
+    poly = c(mean(gm$x), mean(gm$y)),
+    quad = c(if (substr(q, 1, 1) == "+") u[2] - 3 * dx else u[1] + 3 * dx, if (substr(q, 2, 2) == "+") u[4] - dy else u[3] + dy))
+}
+# gating-tree gates `rows` (st$tree rows of one plot) with "name %" labels on the current plot; xv, yv = the events
+# plotted, ovr = gids drawn magenta (file overrides). Used by Review all files and the Figures tab.
+BATCH_COL <- "#E07000"   # gates moved for one batch (study); file overrides are magenta
+draw_tree_rows <- function(rows, gm, xv, yv, ovr = character(), cex = .7, bovr = character()) {
+  u <- par("usr"); taken <- list(); cl <- function(v, a, b) min(max(v, a), b)
+  for (k in seq_len(nrow(rows))) {
+    g1 <- gm[[rows$gid[k]]]; if (is.null(g1)) next; sh <- rows$shape[k]; q <- rows$quad[k]
+    draw_geom(sh, g1, if (rows$gid[k] %in% ovr) "magenta" else if (rows$gid[k] %in% bovr) BATCH_COL else "black")
+    lab <- sprintf("%s %.1f%%", rows$population[k], 100 * mean(in_shape(xv, yv, sh, q, g1)))
+    taken <- c(taken, list(switch(sh,   # quadrant: its own corner of the plot; others inside the gate, near its top-left
+      quad = gate_label(lab, cex = cex, taken = taken, corner = substring(q, 1:2, 1:2) == "+"),
+      rect = gate_label(lab, function(x, y) in_shape(x, y, "rect", "", g1), cl(g1$x0, u[1], u[2]), cl(g1$y1, u[3], u[4]), cex, taken, centre = FALSE),
+      gate_label(lab, function(x, y) pip(x, y, g1), mean(g1$x), mean(g1$y), cex, taken))))
+  }
+}
+# a gate label kept wholly inside the plotted area (its width / height measured at the size drawn). The box's top-left
+# corner is picked on a grid over the plot: whole box inside the gate (inside(x, y) -> logical) and clear of labels
+# already placed (taken: boxes c(x0, x1, y0, y1)), nearest the gate's top-left; a gate narrower than the label: the box
+# starts in it; if none fits, centred on (fx, fy) and
+# clamped to the plot. corner = c(right, top): a quadrant's label in that corner of the plot. -> the box drawn
+gate_label <- function(lab, inside = NULL, fx = NA, fy = NA, cex = .7, taken = list(), corner = NULL, centre = TRUE) {   # centre FALSE: (fx, fy) = top-left
+  u <- par("usr"); w <- strwidth(lab, cex = cex, font = 2); h <- 1.4 * strheight(lab, cex = cex, font = 2)
+  px <- .02 * (u[2] - u[1]); py <- .02 * (u[4] - u[3])
+  lo <- u[1] + px; hi <- max(lo, u[2] - px - w); bo <- min(u[3] + py + h, u[4] - py); to <- u[4] - py   # where the top-left corner may go
+  free <- function(x, y) vapply(seq_along(x), function(i) all(vapply(taken, function(b) x[i] + w <= b[1] || x[i] >= b[2] || y[i] <= b[3] || y[i] - h >= b[4], TRUE)), TRUE)
+  if (!is.null(corner)) { x <- if (corner[1]) hi else lo; y <- if (corner[2]) to else bo }
+  else {
+    gx <- expand.grid(x = seq(lo, hi, length.out = 30), y = seq(to, bo, length.out = 30))
+    lft <- inside(gx$x, gx$y) & inside(gx$x, gx$y - h); lft[is.na(lft)] <- FALSE   # left edge in the gate
+    ok <- lft & inside(gx$x + w, gx$y) & inside(gx$x + w, gx$y - h); ok[is.na(ok)] <- FALSE
+    if (any(ok)) ok[ok] <- free(gx$x[ok], gx$y[ok])
+    if (!any(ok) && any(lft)) { ok <- lft; ok[ok] <- free(gx$x[ok], gx$y[ok]) }   # gate narrower than the label: starts in it, runs on in the plot
+    if (any(ok)) { s <- (gx$y - bo) / max(to - bo, 1e-9) - (gx$x - lo) / max(hi - lo, 1e-9); k <- which(ok)[which.max(s[ok])]; x <- gx$x[k]; y <- gx$y[k] }
+    else if (centre) { x <- min(max(fx - w / 2, lo), hi); y <- min(max(fy + h / 2, bo), to) }
+    else { x <- min(max(fx, lo), hi); y <- min(max(fy, bo), to) }
+  }
+  text(x, y - h / 2, lab, adj = c(0, .5), cex = cex, font = 2)
+  c(x, x + w, y - h, y)
+}
+# N x N unmixing check. v = events x markers (arcsinh), lab = diagonal labels, cs = n x n spectral cosine similarity.
+# Lower triangle: marker j (x) vs marker i (y), dotted zero lines. Upper: cs[i, j], red >= .9 (expect spread there).
+nxn_plot <- function(v, lab, cs, K = NULL) {   # K: pairs with a post-unmixing correction get a magenta frame
+  n <- ncol(v); par(mfrow = c(n, n), mar = rep(.15, 4), cex = 1)   # cex: mfrow shrinks text to 0.66, which ragg (Shiny) draws blank
+  for (i in 1:n) for (j in 1:n) {
+    if (i > j) { r <- dens_rank(v[, j], v[, i], 64); o <- order(r)
+      plot(v[o, j], v[o, i], pch = 16, cex = .2, col = PSEUDO(100)[ceiling(r[o] * 99) + 1], axes = FALSE, xlab = "", ylab = "")
+      abline(v = 0, h = 0, col = "grey50", lty = 3)
+      if (!is.null(K) && (K[i, j] != 0 || K[j, i] != 0)) box(col = "magenta", lwd = 3) else box(col = "grey70")
+    } else { plot.new()
+      if (i == j) text(.5, .5, lab[i], font = 2, cex = .85)
+      else if (is.finite(cs[i, j])) { rect(0, 0, 1, 1, border = NA, col = if (cs[i, j] >= .9) "#f6b0b0" else if (cs[i, j] >= .75) "#fde3bd" else "#eef2f6")
+                                      text(.5, .5, sprintf("%.2f", cs[i, j]), cex = .9) }
+    }
+  }
+}
+# Viability check (Live step, Singlets = live + dead): each marker (x) vs viability ld (y), ncol panels per row.
+# v = events x markers (arcsinh), ld = viability (arcsinh), lab = panel titles, K = post-unmixing correction or NULL.
+ld_strip <- function(v, ld, lab, ldch, K = NULL, ncol = 6) {
+  n <- ncol(v); par(mfrow = c(ceiling(n / ncol), ncol), mar = c(.15, .15, 1.2, .15), cex = 1)
+  for (j in 1:n) { r <- dens_rank(v[, j], ld, 64); o <- order(r)
+    plot(v[o, j], ld[o], pch = 16, cex = .2, col = PSEUDO(100)[ceiling(r[o] * 99) + 1], axes = FALSE, xlab = "", ylab = "")
+    title(lab[j], cex.main = .8, line = .2); abline(v = 0, h = 0, col = "grey50", lty = 3)
+    ch <- colnames(v)[j]
+    if (!is.null(K) && (K[ch, ldch] != 0 || K[ldch, ch] != 0)) box(col = "magenta", lwd = 3) else box(col = "grey70")
+  }
+}
+spectra_cosine <- function(dir, ch) {   # NA for a channel whose fluorophore is not in fluorophore_spectra_used.csv
+  f <- file.path(dir, "_AutoSpectral_QC/fluorophore_spectra_used.csv"); n <- length(ch)
+  if (!file.exists(f)) return(matrix(NA, n, n))
+  S <- as.matrix(read.csv(f, row.names = 1, check.names = FALSE)); S <- S[match(sub("-A$", "", ch), rownames(S)), , drop = FALSE]
+  tcrossprod(S) / tcrossprod(sqrt(rowSums(S^2)))
+}
+
+# ---- headless self-check: Rscript gate_engine.R --------------------------------------------------------------
+if (sys.nframe() == 0) {
+  sq <- list(x = c(0, 1, 1, 0), y = c(0, 0, 1, 1))
+  stopifnot(identical(pip(c(.5, 1.5, .5), c(.5, .5, -1), sq), c(TRUE, FALSE, FALSE)))
+  set.seed(1); v <- c(rnorm(5000, 0, .5), rnorm(5000, 4, .5)); vl <- valley(v); stopifnot(vl > 1, vl < 3)
+  v3 <- c(rnorm(5000, 0, .4), rnorm(5000, 2.5, .4), rnorm(2000, 6, .4))   # neg, dim (tall), bright
+  stopifnot(valley(v3) < 2, valley(v3, pick = "first") < 2, valley(v3, pick = "last") > 3.5)
+  stopifnot(is.na(valley(rnorm(5000))))
+  stopifnot(abs(dead_cut(c(rnorm(8000, 2, .4), rnorm(1500, 3.4, .4))) - 3.1) < .35, is.na(dead_cut(rnorm(5000))))
+  st <- list(panel = c(CD3 = "c3", CD4 = "c4"), cof = list(c3 = 1, c4 = 1))
+  x <- cbind(c3 = sinh(c(rnorm(500, 0, .4), rnorm(500, 4, .4))), c4 = sinh(c(rnorm(750, 0, .4), rnorm(250, 4, .4))))
+  t <- data.frame(population = c("T", "CD4T", "DN"), parent = c("Live", "T", "Live"), x = c("CD3", "CD4", "CD3"), y = c("CD4", "CD3", "CD4"),
+                  shape = c("rect", "poly", "quad"), quad = c("", "", "--"), gid = c("g1", "g2", "g3"))
+  gm <- list(g1 = list(x0 = 2, x1 = Inf, y0 = -Inf, y1 = Inf), g2 = list(x = c(2, 9, 9, 2), y = c(-9, -9, 9, 9)), g3 = suggest_quad(axis_val(x, "CD3", st), axis_val(x, "CD4", st)))
+  M <- gate_tree(x, t, gm, st)
+  stopifnot(abs(sum(M[, "T"]) - 500) < 10, abs(sum(M[, "CD4T"]) - 250) < 10, abs(sum(M[, "DN"]) - 500) < 10, identical(descendants(t, "T"), "CD4T"))
+  for (i in 1:3) stopifnot(all.equal(str_geom(t$shape[i], geom_str(t$shape[i], gm[[i]])), gm[[i]], tolerance = 1e-4))
+  old <- list(tree = data.frame(population = "T", parent = "Live", x = "CD3", y = "CD4", xgate = "+", ygate = "", method = "tallest"),
+              rects = list(T = list(x0 = 2, x1 = Inf, y0 = -Inf, y1 = Inf)), rect_override = list(f1 = list(T = list(x0 = 1, x1 = Inf, y0 = -Inf, y1 = Inf))))
+  m <- migrate_state(old); stopifnot(m$tree$gid == "g1", m$geom$g1$x0 == 2, m$geom_override$f1$g1$x0 == 1, new_gid(m$tree) == "g2")
+  K <- empty_comp(c("c3", "c4")); x2 <- x; x2[, "c4"] <- x[, "c4"] + .1 * x[, "c3"]   # 10% CD3 spill into CD4, removed by K
+  K["c3", "c4"] <- -.1; stopifnot(all.equal(apply_comp(x2, K), x), identical(apply_comp(x2, NULL), x2), identical(comp_summary(K), list(pairs = 1L, max = .1)))
+  fw <- freq_wide(data.frame(file = c("a", "a", "b"), population = c("all", "T", "T"), pct_of_parent = c(NA, 40, 50)))
+  stopifnot(identical(names(fw), c("file", "T")), identical(fw$T, c(40, 50)), identical(csv_q(c("=x", "-1", "-x")), c("'=x", "-1", "'-x")))
+  stopifnot(identical(fair_share(c(10, 20), 100), c(10, 20)), identical(fair_share(c(6e4, 2e5, 1.5e5, 2.5e5, 1.2e5), 5e5), c(6e4, 1.1e5, 1.1e5, 1.1e5, 1.1e5)))
+  star <- list(x = c(0, 4, 1, 2, 3), y = c(0, 2, 3, -1, 3))   # self-intersecting: even-odd rule
+  stopifnot(identical(pip(c(2, 2, 1.2, 9), c(1.5, 2.7, .9, 1), star), c(FALSE, FALSE, TRUE, FALSE)))
+  rr <- c("P/w/wells_A4 CD3 FULL_2026_10_16_20_34_45 AutoSpectral.fcs", "P/w/wells_A4 CD3 FULL_2026_10_16_20_58_38 AutoSpectral.fcs",
+          "P/w/wells_A5 CD3 RTK-1_2026_10_16_20_50_23 AutoSpectral.fcs", "P/x/wells_A4 CD3 FULL_2026_10_16_19_00_00 AutoSpectral.fcs", "P/Tube_001.fcs")
+  stopifnot(identical(earlier_recording(rr), c(TRUE, FALSE, FALSE, FALSE, FALSE)))
+  di <- dens_index(c(rnorm(5000), 3), c(rnorm(5000), 3), c(-4, 4, -4, 4), 40, 30)
+  stopifnot(identical(dim(di), c(30L, 40L)), all(di[!is.na(di)] %in% 1:100), sum(!is.na(di)) > 300)
+  s1 <- strat_init(list(tree = "A", geom = list(g1 = 1), layout = "L"))
+  s2 <- strat_open(s1, "B", s1$strat); s3 <- strat_open(s2, "C", NA)
+  stopifnot(identical(s2$tree, "A"), identical(s2$layout, "L"), nrow(s3$tree) == 0, is.null(s3$layout), identical(names(s3$strats), c("Strategy 1", "B", "C")))
+  s4 <- strat_open(s3, "Strategy 1"); stopifnot(identical(s4$tree, "A"), identical(s4$geom, list(g1 = 1)), length(s4$strats$`Strategy 1`) == 0, nrow(s4$strats$C$tree) == 0)
+  td <- tempfile(); dir.create(file.path(td, "_gating"), recursive = TRUE)
+  stopifnot(basename(strat_out(td, s4)) == "_gating", basename(strat_out(td, strat_open(s4, "C"))) == "C")
+  tc <- data.frame(population = c("CD8+", "MET+ CD8+", "hi", "CD4+", "Q1", "Q2"), parent = c("Live", "CD8+", "MET+ CD8+", "Live", "CD8+", "CD8+"),
+                   x = "CD3", y = "CD4", shape = c("rect", "rect", "poly", "rect", "quad", "quad"), quad = c("", "", "", "", "++", "--"), gid = c("g1", "g2", "g3", "g4", "g5", "g5"))
+  sc <- list(tree = tc, geom = list(g1 = 1, g2 = 2, g3 = 3, g4 = 4, g5 = 5), axes = list(`MET+ CD8+` = c("CD3", "CD4")))
+  cg <- copy_gates(sc, c("MET+ CD8+", "hi", "Q1", "Q2"), "CD4+"); t2 <- cg$st$tree   # "hi" comes along with its parent, not twice
+  stopifnot(identical(cg$new, c("MET+ CD4+", "hi in CD4+", "Q1 in CD4+", "Q2 in CD4+")), nrow(t2) == 10,
+            identical(t2$parent[7:10], c("CD4+", "MET+ CD4+", "CD4+", "CD4+")), identical(t2$gid[7:10], c("g6", "g7", "g8", "g8")),
+            identical(cg$st$geom$g7, 3), identical(cg$st$axes$`MET+ CD4+`, c("CD3", "CD4")))
+  stopifnot(identical(copy_gates(cg$st, "MET+ CD8+", "CD4+")$new[1:2], c("MET+ CD4+ 2", "hi in CD4+ 2")))
+  # study: layered gates (study <- batch <- file) and batch keys
+  sb <- list(geom = list(g1 = "S", g2 = "S"), geom_batch = list(B1 = list(g1 = "B")), geom_override = list(`B1/f.fcs` = list(g2 = "F")),
+             gates = list(debris = "S", live = "S"), gate_batch = list(B1 = list(live = "B")), overrides = list(`B1/f.fcs` = list(debris = "F")))
+  stopifnot(identical(geom_for(sb, "B1/f.fcs"), list(g1 = "B", g2 = "F")), identical(geom_for(sb, "B1/"), list(g1 = "B", g2 = "S")),
+            identical(geom_for(sb, "B2/f.fcs"), sb$geom), identical(geom_for(sb), sb$geom),
+            identical(gates_for(sb, "B1/f.fcs"), list(debris = "F", live = "B")), identical(gates_for(sb, "B2/"), sb$gates),
+            identical(gates_for(list(gates = list(a = 1)), "sub/f.fcs"), list(a = 1)),   # one experiment, file in a subfolder
+            is_brel("B1/"), !is_brel("B1/f.fcs"), identical(batch_of("B1/x/f.fcs"), "B1"))
+  pb <- promote_batch(sb, "B1", "g1", c("live", "debris"))
+  stopifnot(identical(pb$geom$g1, "B"), !length(pb$geom_batch$B1), identical(pb$gates$live, "B"), identical(pb$gates$debris, "S"),
+            !length(pb$gate_batch$B1), identical(promote_batch(sb, "B9", "g1", "live"), sb))
+  us1 <- cbind(c1 = rnorm(2000, 0, 300), c2 = rnorm(2000, 0, 300)); us2 <- cbind(c1 = rnorm(2000, 0, 3000), c2 = rnorm(2000, 0, 300))
+  stopifnot(identical(suggest_widest(list(a = us1, b = us2), c("B1", "B2"), c("c1", "c2")), c(c1 = 10000, c2 = 1000)))
+  sd <- tempfile(); dir.create(sd); new_study(sd); e1 <- file.path(sd, "Run 1_AutoSpectral"); e2 <- file.path(sd, "x", "Run 1_AutoSpectral")
+  dir.create(e1); dir.create(e2, recursive = TRUE)
+  stopifnot(add_batch(sd, e1) == "Run_1", add_batch(sd, e2) == "Run_1_2", nrow(read_study(sd)) == 2, inherits(try(add_batch(sd, e1), silent = TRUE), "try-error"))
+  stopifnot(is.null(prefix_rels(list(tree = 1), "B")$strat), identical(own_slot("B1/", "geom"), c("geom_batch", "B1")),
+            identical(own_slot("B1/f.fcs", "gates"), c("overrides", "B1/f.fcs")))
+  so <- list(); k <- own_slot("B1/", "gates"); so[[k[1]]][[k[2]]][["live"]] <- list(x = 1); stopifnot(identical(so$gate_batch$B1$live, list(x = 1)))
+  pr <- prefix_rels(list(overrides = list(a.fcs = 1), geom_override = list(a.fcs = 2), layout = data.frame(sample = c("", "a.fcs")),
+                         strats = list(S = list(geom_override = list(b.fcs = 3)))), "B1")
+  stopifnot(names(pr$overrides) == "B1/a.fcs", names(pr$geom_override) == "B1/a.fcs", identical(pr$layout$sample, c("", "B1/a.fcs")),
+            names(pr$strats$S$geom_override) == "B1/b.fcs")
+  rb <- recof(list(cof = list(c3 = 1), panel = c(CD3 = "c3"), tree = data.frame(gid = "g1", x = "CD3", y = "SSC-A"),
+                   geom = list(g1 = list(x0 = 1, x1 = Inf, y0 = 0, y1 = 1)), geom_batch = list(B = list(g1 = list(x0 = 2, x1 = Inf, y0 = 0, y1 = 1)))), "c3", 2)
+  stopifnot(all.equal(rb$geom_batch$B$g1$x0, asinh(sinh(2) / 2)))
+  cat("gate_engine self-check OK\n")
+}
