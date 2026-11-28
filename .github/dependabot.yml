@@ -1,0 +1,7 @@
+# Keeps the GitHub Actions used by the test and release workflows up to date (opens a pull request when one changes).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
