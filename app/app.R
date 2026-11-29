@@ -165,6 +165,7 @@ ui <- do.call(navbarPage, c(list(span(tags$img(src = "pear.png", alt = "", heigh
         });")),
       DT::DTOutput("ctrl_table"),
       conditionalPanel("input.mode == 'spectroflo_xml'", DT::DTOutput("xml_table"), plotOutput("xml_plot", height = 300)),
+      uiOutput("spread_ui"),
       h4("Log"),
       tags$pre(style = "height:520px;overflow-y:scroll;font-size:11px", textOutput("log"))
     )
@@ -520,8 +521,21 @@ server <- function(input, output, session) {
   observe({                                                    # a run just finished
     if (is.null(rv$job)) return()
     if (rv$job$is_alive()) { invalidateLater(2000); return() }
-    if (identical(isolate(rv$job$get_exit_status()), 0L)) prefill_unmixed(isolate(input$out))
+    if (identical(isolate(rv$job$get_exit_status()), 0L)) { prefill_unmixed(isolate(input$out)); rv$spread_v <- isolate(rv$spread_v %||% 0) + 1 }
   })
+  # spread check: the output folder's spectra (after a run, or a folder that already holds one)
+  spread <- reactive({ rv$spread_v; o <- input$out; req(length(o) == 1, nzchar(o), dir.exists(o)); tryCatch(spread_qc(o), error = function(e) NULL) })
+  output$spread_ui <- renderUI({ q <- spread(); req(q); p <- head(q$pairs, 10)
+    tagList(h4("Spread check (from the spectra used)"),
+      helpText("Higher = more spillover spreading between the two dyes after unmixing: dim markers on such pairs are hard to resolve.",
+               "Complexity index: the whole panel (SpectroFlo's measure; higher = harder to unmix). Written to _AutoSpectral_QC/spread_matrix.csv.",
+               "From AutoSpectral's hotspot matrix; it predicts spread from the spectra alone, so check the pairs at risk in 2. Gate › N×N."),
+      tags$table(class = "table table-condensed", style = "max-width:520px;font-size:12px",
+        tags$tr(tags$th("Pairs most at risk"), tags$th("spread"), tags$th("similarity")),
+        lapply(seq_len(nrow(p)), function(i) tags$tr(tags$td(sprintf("%s / %s", sub("-A$", "", p$a[i]), sub("-A$", "", p$b[i]))),
+                                                     tags$td(sprintf("%.1f", p$spread[i])), tags$td(sprintf("%.2f", p$similarity[i]))))),
+      plotOutput("spread_plot", height = 640, width = 680)) })
+  output$spread_plot <- renderPlot({ q <- spread(); req(q); spread_plot(q$H, q$ci) })
   observeEvent(input$out, prefill_unmixed(input$out), ignoreInit = TRUE)
   observe(prefill_unmixed(get_pref("last_out")))               # app start: the last run's folder
 

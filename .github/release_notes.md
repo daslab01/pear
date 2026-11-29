@@ -1,10 +1,12 @@
 ## What's new
 
-- Simpler layout: 1. Unmix (optional), 2. Gate, 3. Figures; Compare with SpectroFlo is under **More**
-- Drag folders straight into the boxes
-- **Match controls to dyes** (was "Draft control file"), with a clear checklist
-- Analysis saved automatically to `Pear workspace.json`: copy the folder to share or archive
-- Studies can be moved to another drive or computer
+- Gate order: Debris › Singlets › Live › **Cofactors** (now chosen on live stained cells) › N×N
+- **Accept all suggested** cofactors in one click
+- N×N shows the **20 pairs most at risk** first, with more cells
+- **Overlay an FMO or unstained** as red contours on any gating plot
+- **Slider under each axis**: compress or spread the negatives (no numbers to type)
+- Run: **% of any population** (e.g. CD45+), **cells per µL** from counting beads, **export populations as FCS**
+- Unmix: **spread check** (complexity index, spread matrix, pairs at risk)
 
 ## Install (macOS 13+, Apple silicon or Intel)
 
@@ -17,4 +19,5 @@
 ## Notes
 
 - Your data stays on your Mac; Pear only goes online to install R packages
+- Older workspaces open as before
 - Guide: [app/README.md](https://github.com/daslab01/pear/blob/main/app/README.md)

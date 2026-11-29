@@ -10,19 +10,23 @@
 - **Unstained files**: names must contain "Unstained" ("US" is not unstained). Include one per condition. **Gate the cells for autofluorescence…** to leave out debris
 - **Method**: *AutoSpectral* (autofluorescence per cell) or *OLS* (matches SpectroFlo)
 - **Run**: output folder mirrors `Raw/`; QC in `_AutoSpectral_QC/`. A well recorded twice uses the last recording
+- **Spread check** (after Run): complexity index, spread matrix and the pairs most at risk, predicted from the spectra
 
 ## 2. Gate
 
 - **Folder to gate**: the output of 1. Unmix, FCS files unmixed on the cytometer (label channels before export), or a study folder
 - Skipped files: Beads, Water, Cell control, earlier recordings of a well
 - Steps:
-  1. **Load**: pools the stained files (up to 500,000 events), suggests cofactors and gates
-  2. **Cofactors**: click the best of four per marker
-  3. **Debris / Singlets / Live**: click corners, **Save gate** (or **Auto-suggest**)
-  4. **N×N check**: every marker pair; diagonal smears mean a bad spectrum. Post-unmixing compensation is manual only: fix the control first
-  5. **Gating tree**: rectangle, polygon or quadrant; double-click a population to open it; drag gates to adjust
+  1. **Load**: pools the stained files (up to 500,000 events), suggests gates
+  2. **Debris / Singlets / Live**: click corners, **Save gate** (or **Auto-suggest**). Live: correct viability spill first (live + dead cells); viability cofactor here
+  3. **Cofactors**: on live stained cells; **Accept all suggested**, or click the best of four per marker
+  4. **N×N check** (live cells): the 20 pairs most at risk first, every pair on request; diagonal smears mean a bad spectrum. Post-unmixing compensation is manual only: fix the control first
+  5. **Gating tree**: rectangle, polygon or quadrant; double-click a population to open it; drag gates to adjust. **Overlay a control**: FMO or unstained as red contours. Slider under each marker axis: compress or spread the negatives
   6. **Review all files**: double-click a file to give it its own gate
-  7. **Run**: writes `_gating/counts.csv`, `frequencies.csv`, `mfi.csv`, `gates_used.csv`
+  7. **Run**: writes `_gating/counts.csv`, `frequencies.csv` (% of parent), `frequencies_of_live.csv`, `mfi.csv`, `gates_used.csv`. Optional:
+     - **Also give % of** a population (e.g. CD45+)
+     - **Counting beads**: draw the bead gate, enter beads per tube and volume → `cells_per_ul.csv`
+     - **Export as FCS**: chosen populations per file → `_gating/export/` (for UMAP / FlowSOM elsewhere)
 
 ## 3. Figures
 

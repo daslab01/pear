@@ -9,7 +9,7 @@ test_that("every R file of the app and the launcher parses", {
 test_that("gate_engine.R headless self-check (Rscript gate_engine.R) passes", {
   rs <- file.path(R.home("bin"), "Rscript")
   out <- suppressWarnings(system2(rs, c("--vanilla", shQuote(app_file("gate_engine.R"))), stdout = TRUE, stderr = TRUE,
-                                  env = paste0("R_LIBS=", paste(.libPaths(), collapse = ":"))))
+                                  env = paste0("R_LIBS=", shQuote(paste(.libPaths(), collapse = ":")))))   # quoted: a library path may hold a space
   expect_true(any(grepl("gate_engine self-check OK", out)), info = paste(out, collapse = "\n"))
 })
 

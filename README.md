@@ -24,7 +24,7 @@ Spectral flow cytometry for the Cytek Aurora, made by the Das lab (UCL).
 - Run from R: `shiny::runApp("app")`
 - Tests: `Rscript tests/testthat.R` (run on every push)
 - Build the Mac app: `sh macos/build_app.sh`
-- Release: `git tag v1.2.0 && git push origin v1.2.0` (GitHub builds and publishes it)
+- Release: `git tag vX.Y.Z && git push origin vX.Y.Z` (GitHub builds and publishes it)
 
 ## Credits
 

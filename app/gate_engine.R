@@ -247,6 +247,15 @@ suggest_cofactor <- function(us, ch) {   # 3 x robust SD of the unstained, snapp
 # ur: unstained events per file, grp: each file's batch. Suggested per batch, then the widest per channel: too small a
 # cofactor splits a broad negative into two false populations, too large only squashes dim positives a little.
 suggest_widest <- function(ur, grp, ch) do.call(pmax, lapply(split(ur, grp), function(u) suggest_cofactor(do.call(rbind, u), ch)))
+# from stained live cells x: their negatives are wider than the unstained's (spillover spreading). Unmixed negatives
+# sit around 0, so the events below 0 are their lower half: 3 x the RMS of those, snapped to the grid. NA for a
+# channel with fewer than 200 events below 0 (e.g. a marker every cell carries): the unstained suggestion stands.
+suggest_cofactor_stained <- function(x, ch) vapply(setNames(ch, ch), function(c) {
+  v <- x[, c]; n <- v[is.finite(v) & v < 0]; if (length(n) < 200) return(NA_real_)
+  COFACTORS[which.min(abs(log(COFACTORS / max(3 * sqrt(mean(n^2)), 100))))] }, 0)
+# suggestion = the wider of the two per channel (a too-small cofactor splits a broad negative into two)
+combine_cof <- function(us, stained) { k <- intersect(names(stained)[is.finite(stained)], names(us))
+  us[k] <- pmax(us[k], stained[k]); us }
 
 # ---- densities -----------------------------------------------------------------------------------------------
 peaks <- function(v, minh = 0.05) {
@@ -620,9 +629,15 @@ run_gating <- function(dir, st, progress = function(i, n, f) NULL, out = file.pa
   dir.create(file.path(out, "labels"), recursive = TRUE, showWarnings = FALSE)
  panel <- st$panel; t <- st$tree; if (is.null(t)) t <- empty_tree()
   counts <- list(); mfi <- list(); used <- list()
+  ref <- st$ref_pop; if (!isTRUE(ref %in% t$population)) ref <- NULL   # % of a reference population (e.g. CD45+), its descendants only
+  under_ref <- if (!is.null(ref)) c(ref, descendants(t, ref))
+  bd <- st$beads; beads <- !is.null(st$gates$beads) && isTRUE(bd$on) && isTRUE(bd$n > 0) && isTRUE(bd$vol > 0)   # counting beads -> cells per µL
+  exp_pops <- intersect(st$export_pops, c("live", t$population)); if (!HAVE_FLOWCORE) exp_pops <- character()
+  exp_dir <- file.path(out, "export"); unlink(exp_dir, recursive = TRUE); exported <- 0L   # a fresh export each run
   for (i in seq_len(nrow(s))) {
     progress(i, nrow(s), s$rel[i])
-    x <- read_raw(s$path[i]); miss <- panel[!panel %in% colnames(x)]
+    ff <- if (length(exp_pops) && !s$unstained[i]) read.FCS(s$path[i], transformation = FALSE, truncate_max_range = FALSE)
+    x <- if (!is.null(ff)) exprs(ff) else read_raw(s$path[i]); miss <- panel[!panel %in% colnames(x)]
     if (length(miss)) stop(s$rel[i], " has no channel for ", paste0(names(miss), " (", miss, ")", collapse = ", "),
                            ": every file must hold the whole panel. Unmix it with the same controls, or move it out of the folder.")
     x <- apply_comp(x, comp_of(st)); g <- gates_for(st, s$rel[i]); sc <- scatter_steps(x, g, st$cof)
@@ -638,26 +653,44 @@ run_gating <- function(dir, st, progress = function(i, n, f) NULL, out = file.pa
     }
     n <- sapply(pops, sum); pc <- ifelse(parent[names(pops)] == "", NA, n[parent[names(pops)]])
     pct <- function(den) { den <- rep_len(den, length(n)); ifelse(is.na(den) | den == 0, NA, round(100 * n / den, 4)) }   # % of a denominator; NA when it is 0
-    counts[[i]] <- data.frame(file = s$rel[i], population = names(pops), parent = parent[names(pops)], count = n, parent_count = pc,
-                              pct_of_parent = pct(pc), pct_of_live = pct(n[["live"]]), pct_of_total = pct(n[["all"]]))
+    cn_i <- data.frame(file = s$rel[i], population = names(pops), parent = parent[names(pops)], count = n, parent_count = pc,
+                       pct_of_parent = pct(pc), pct_of_live = pct(n[["live"]]), pct_of_total = pct(n[["all"]]))
+    if (!is.null(ref)) cn_i[[paste0("pct_of_", ref)]] <- if (ref %in% names(n)) ifelse(names(pops) %in% under_ref, pct(n[[ref]]), NA) else NA
+    if (beads) { nb <- sum(in_gate(x, g$beads, st$cof), na.rm = TRUE)   # bead events in this tube
+      cn_i$bead_events <- nb; cn_i$cells_per_ul <- if (nb > 0) round(n / nb * bd$n / bd$vol, 4) else NA }
+    counts[[i]] <- cn_i
+    for (p in if (!is.null(ff)) intersect(exp_pops, names(pops))) {   # stained files only   # gated events as FCS (values as Pear gated them: with any post-unmixing correction)
+      k <- which(pops[[p]]); if (!length(k)) next
+      d <- file.path(exp_dir, gsub("[^A-Za-z0-9+_. -]", "_", p)); dir.create(d, recursive = TRUE, showWarnings = FALSE)
+      f1 <- ff[k, ]; exprs(f1)[, colnames(x)] <- x[k, , drop = FALSE]
+      nm <- gsub("/", "_", s$rel[i])   # a study's rel starts with its batch: unique across batches
+      write.FCS(f1, file.path(d, nm)); exported <- exported + 1L
+    }
     mfi[[i]] <- do.call(rbind, lapply(setdiff(names(pops), c("all", "cells", "singlets")), function(p) if (sum(pops[[p]]) >= 20)
       data.frame(file = s$rel[i], population = p, marker = names(panel), median_raw = apply(x[pops[[p]], panel, drop = FALSE], 2, median))))
     saveRDS(lapply(pops[-1], which), file.path(out, "labels", paste0(file_key(s$rel[i]), ".rds")))
   }
   bt <- function(d) csv_cells(if (!is.null(d) && any(!is.na(s$batch))) cbind(batch = s$batch[match(d$file, s$rel)], d) else d)   # study: batch column first
-  cn <- do.call(rbind, counts); rownames(cn) <- NULL
+  cn <- do.call(rbind, lapply(counts, function(d) { for (k in setdiff(unique(unlist(lapply(counts, names))), names(d))) d[[k]] <- NA; d }))
+  rownames(cn) <- NULL
   f <- function(n) file.path(out, n); fw <- freq_wide(cn)
+  wide <- function(col, file) { fn <- f(file); write.csv(csv_cells(bt(freq_wide(cn, col)), header = TRUE), fn, row.names = FALSE); fn }
   write.csv(bt(cn), f("counts.csv"), row.names = FALSE)
   write.csv(csv_cells(bt(fw), header = TRUE), f("frequencies.csv"), row.names = FALSE)   # population names are column headers here
+  extra <- c(wide("pct_of_live", "frequencies_of_live.csv"),
+             if (!is.null(ref)) wide(paste0("pct_of_", ref), paste0("frequencies_of_", gsub("[^A-Za-z0-9+_-]", "_", ref), ".csv")),
+             if (beads) wide("cells_per_ul", "cells_per_ul.csv"))
+  for (old in setdiff(list.files(out, "^(frequencies_of_.*|cells_per_ul)\\.csv$", full.names = TRUE), extra)) unlink(old)   # left from an earlier setting
   write.csv(bt(do.call(rbind, mfi)), f("mfi.csv"), row.names = FALSE)
   if (length(used)) write.csv(bt(do.call(rbind, used)), f("gates_used.csv"), row.names = FALSE)
   write.csv(csv_cells(data.frame(marker = names(panel), channel = panel, cofactor = unlist(st$cof[panel]))), f("cofactors.csv"), row.names = FALSE)
-  structure(cn, written = c(f(c("counts.csv", "frequencies.csv", "mfi.csv")), if (length(used)) f("gates_used.csv"), f("cofactors.csv"), f("labels")),
+  structure(cn, written = c(f(c("counts.csv", "frequencies.csv")), extra, f("mfi.csv"), if (length(used)) f("gates_used.csv"), f("cofactors.csv"),
+                            if (exported) exp_dir, f("labels")),
             freq = fw)
 }
-# counts (long) -> one row per file, one column per population (every one but "all", in first-seen order): % of parent
-freq_wide <- function(cn) { p <- unique(cn$population[cn$population != "all"]); fl <- unique(cn$file)   # NA: not gated in that file (unstained)
-  data.frame(file = fl, setNames(lapply(p, function(q) { r <- cn[cn$population == q, ]; r$pct_of_parent[match(fl, r$file)] }), p),
+# counts (long) -> one row per file, one column per population (every one but "all", in first-seen order): column col
+freq_wide <- function(cn, col = "pct_of_parent") { p <- unique(cn$population[cn$population != "all"]); fl <- unique(cn$file)   # NA: not gated in that file (unstained)
+  data.frame(file = fl, setNames(lapply(p, function(q) { r <- cn[cn$population == q, ]; r[[col]][match(fl, r$file)] }), p),
              check.names = FALSE, stringsAsFactors = FALSE) }
 
 # ---- plots ---------------------------------------------------------------------------------------------------
@@ -837,6 +870,48 @@ ld_strip <- function(v, ld, lab, ldch, K = NULL, ncol = 6) {
     if (!is.null(K) && (K[ch, ldch] != 0 || K[ldch, ch] != 0)) box(col = "magenta", lwd = 3) else box(col = "grey70")
   }
 }
+# Spread predicted from the spectra alone. S = fluorophores x detectors.
+# spread_matrix: AutoSpectral's hotspot matrix, sqrt|inverse of the cosine-similarity matrix| (Burton, AutoSpectral::
+# calculate.hotspot.matrix): a large value = a pair whose unmixing amplifies each other's noise, i.e. spread.
+# complexity_index: condition number of the peak-normalised spectra, as SpectroFlo reports it; higher = harder to unmix.
+spectra_norm <- function(S) { S <- as.matrix(S); S / apply(abs(S), 1, max) }
+cosine_of <- function(S) { n <- sqrt(rowSums(S^2)); tcrossprod(S) / tcrossprod(n) }
+spread_matrix <- function(S) { H <- sqrt(abs(MASS::ginv(cosine_of(as.matrix(S))))); dimnames(H) <- list(rownames(S), rownames(S)); H }
+complexity_index <- function(S) kappa(t(spectra_norm(S)), exact = TRUE)
+read_spectra <- function(dir) { f <- file.path(dir, "_AutoSpectral_QC/fluorophore_spectra_used.csv")
+  if (file.exists(f)) as.matrix(read.csv(f, row.names = 1, check.names = FALSE)) }
+# every pair of the channels ch (named by marker), most at risk first: highest spread (either direction), then
+# similarity. Spread is computed on the whole panel S (it depends on every dye), then the pairs of ch are kept.
+# -> data.frame(a, b = channels, similarity, spread); NULL without spectra
+risky_pairs <- function(S, ch) {
+  if (is.null(S)) return(NULL); f <- sub("-A$", "", ch); ok <- f %in% rownames(S); if (sum(ok) < 2) return(NULL)
+  ch <- ch[ok]; k <- match(f[ok], rownames(S)); H <- spread_matrix(S)[k, k, drop = FALSE]; cs <- cosine_of(as.matrix(S))[k, k, drop = FALSE]
+  ij <- which(upper.tri(H), arr.ind = TRUE)
+  p <- data.frame(a = unname(ch[ij[, 1]]), b = unname(ch[ij[, 2]]), similarity = cs[ij], spread = pmax(H[ij], t(H)[ij]))
+  p <- p[order(-p$spread, -p$similarity), , drop = FALSE]; rownames(p) <- NULL; p }
+# the pairs most at risk, one panel each (Live events): v = events x channels (arcsinh), labels by channel
+pair_grid <- function(v, pairs, lab, K = NULL, ncol = 5) {
+  n <- nrow(pairs); par(mfrow = c(ceiling(n / ncol), ncol), mar = c(1.2, 1.2, 2.6, .3), mgp = c(.2, 0, 0), cex = 1)
+  for (k in seq_len(n)) { a <- pairs$a[k]; b <- pairs$b[k]; r <- dens_rank(v[, a], v[, b], 128); o <- order(r)
+    plot(v[o, a], v[o, b], pch = 16, cex = .25, col = PSEUDO(100)[ceiling(r[o] * 99) + 1], axes = FALSE, xlab = lab[[a]], ylab = lab[[b]], cex.lab = .75)
+    title(sprintf("%s vs %s\nspread %.1f · similarity %.2f", lab[[a]], lab[[b]], pairs$spread[k], pairs$similarity[k]), cex.main = .72, line = .3)
+    abline(v = 0, h = 0, col = "grey50", lty = 3)
+    if (!is.null(K) && (K[a, b] != 0 || K[b, a] != 0)) box(col = "magenta", lwd = 3) else box(col = "grey70")
+  }
+}
+# Unmix QC: spread_matrix.csv (+ the complexity index) beside the spectra; -> list(H, ci, pairs) or NULL without spectra
+spread_qc <- function(dir, write = TRUE) { S <- read_spectra(dir); if (is.null(S) || nrow(S) < 2) return(NULL)
+  H <- spread_matrix(S); ci <- complexity_index(S)
+  if (write) try(write.csv(round(H, 3), file.path(dir, "_AutoSpectral_QC/spread_matrix.csv")), silent = TRUE)   # read-only folder: shown, not written
+  ch <- setNames(paste0(rownames(S), "-A"), rownames(S)); list(H = H, ci = ci, pairs = risky_pairs(S, ch)) }
+spread_plot <- function(H, ci) {   # heat map of the off-diagonal spread, white -> red; numbers in the cells
+  n <- nrow(H); D <- H; diag(D) <- NA; top <- max(3, quantile(D, .99, na.rm = TRUE)); cols <- colorRampPalette(c("#ffffff", "#fde3bd", "#f08060", "#b00000"))(100)
+  par(mar = c(7, 7, 3, 1), cex = 1); image(1:n, 1:n, t(pmin(D, top))[, n:1, drop = FALSE], col = cols, zlim = c(0, top), axes = FALSE, xlab = "", ylab = "",
+    main = sprintf("Spread predicted from the spectra · complexity index %.1f", ci), cex.main = .9)
+  axis(1, 1:n, rownames(H), las = 2, cex.axis = .6, tick = FALSE); axis(2, 1:n, rev(rownames(H)), las = 1, cex.axis = .6, tick = FALSE)
+  if (n <= 45) text(rep(1:n, n), rep(n:1, each = n), ifelse(is.na(t(D)), "", sprintf("%.1f", t(D))), cex = if (n > 25) .45 else .8,
+                    col = ifelse(!is.na(t(D)) & t(D) > .55 * top, "white", "black"))
+  box(col = "grey70") }
 spectra_cosine <- function(dir, ch) {   # NA for a channel whose fluorophore is not in fluorophore_spectra_used.csv
   f <- file.path(dir, "_AutoSpectral_QC/fluorophore_spectra_used.csv"); n <- length(ch)
   if (!file.exists(f)) return(matrix(NA, n, n))

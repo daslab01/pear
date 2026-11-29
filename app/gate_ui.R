@@ -1,13 +1,14 @@
 # Tab "2. Gate": UI + server. Engine functions in gate_engine.R. State saved on every change to <dir>/_gating/state.rds and
 # <dir>/Pear workspace.json (write_workspace).
-STEPS <- c("Cofactors" = "cof", "Debris (FSC-A / SSC-A)" = "debris", "Singlets (FSC-A / FSC-H)" = "singlet",
-           "Live (LIVE/DEAD)" = "live", "N×N unmixing check" = "nxn", "Gating tree" = "tree", "Review all files" = "review", "Run" = "run")
+STEPS <- c("Debris (FSC-A / SSC-A)" = "debris", "Singlets (FSC-A / FSC-H)" = "singlet", "Live (LIVE/DEAD)" = "live",
+           "Cofactors" = "cof", "N×N unmixing check" = "nxn", "Gating tree" = "tree", "Review all files" = "review", "Run" = "run")
 # (the former Layout step is replaced by the Figures tab's gating-strategy figure; st$layout of old state.rds files is kept, not shown)
 # hover text of the (i) next to each step: why the step is done, for students
 STEP_INFO <- c(
   cof = paste("Unmixed fluorescence has negative values and a wide range, so it is shown on an arcsinh scale: linear near zero,",
               "logarithmic for bright cells. The cofactor sets where the linear part ends. Too low and the negative cells split",
-              "into two false populations; too high and dim positive cells are squashed into the negatives."),
+              "into two false populations; too high and dim positive cells are squashed into the negatives. Chosen on live",
+              "stained cells, after the scatter and live gates: their negatives are wider than the unstained's (spillover spreading)."),
   debris = paste("Forward scatter (FSC) roughly reflects cell size, side scatter (SSC) granularity. Debris, platelets and cell",
                  "fragments sit at low FSC. Removing them stops them counting in percentages and adding non-specific signal."),
   singlet = paste("Two cells passing the laser together (a doublet) give about twice the signal area (FSC-A) for a similar",
@@ -33,8 +34,9 @@ step_choices <- function() lapply(names(STEPS), function(n)
 THUMB <- 300; THUMB_COLS <- 5   # review grid (px per thumbnail, per row)
 # populations before Live: population -> the scatter / live gate drawn on it, and that gate's population
 PRE_POPS <- list(`All events` = c("debris", "Cells"), Cells = c("singlet", "Singlets"), Singlets = c("live", "Live"))
-NXN_PX <- 95; NXN_EVENTS <- 5000   # N x N check: px per panel, concatenated Live events plotted
-LD_PX <- 150; LD_COLS <- 6   # Live step viability check: px per panel, panels per row (concatenated Singlets, NXN_EVENTS plotted)
+NXN_PX <- 95; NXN_EVENTS <- 10000   # N x N check, every pair: px per panel, concatenated Live events plotted
+PAIR_N <- 20; PAIR_PX <- 230; PAIR_COLS <- 5; PAIR_EVENTS <- 25000   # N x N check, the pairs most at risk (default view)
+LD_PX <- 150; LD_COLS <- 6; LD_EVENTS <- 10000   # Live step viability check: px per panel, panels per row, concatenated Singlets plotted
 # why post-unmixing compensation is a last resort: shown beside the N x N grid and at the top of the pair pop-up
 COMP_WHY <- c(
   "Leftover spill after unmixing usually means a spectrum is wrong (control too dim, beads instead of cells, a degraded tandem, different autofluorescence, gain mismatch). Fix the control and unmix again instead.",
@@ -46,6 +48,7 @@ comp_warn <- function(short = FALSE) div(class = "alert alert-warning", style = 
   strong("Use post-unmixing compensation sparingly, and never automatically."),
   if (short) span(" It hides a wrong spectrum, can erase real co-expression, and must be reported in methods. Check against an FMO or single stain first.")
   else tags$ul(style = "margin:4px 0 0;padding-left:18px", lapply(COMP_WHY, tags$li)))
+COF_STEPS <- c(100, 150, 250, 400, 600, 1000, 1500, 2500, 4000, 6000, 10000, 15000, 25000, 40000)   # axis slider notches (arcsinh cofactor)
 CMP_EVENTS <- 15000; CMP_MAX <- 0.2   # compensation editor: events drawn, slider end (fraction of the other channel; the number box goes further)
 # compensation editor: R sends raw + base values once ("cmp_data"); dragging redraws in the browser, no round trip.
 # X' = bx + kx * ry, Y' = by + ky * rx (base = corrected with this pair's two coefficients at 0), then arcsinh
@@ -78,6 +81,7 @@ CMP_JS <- "
   $(document).on('click', '#cmp_reset', function() { set('kx', 0); set('ky', 0); draw(); });
   // grid plots (N x N, review): Shiny's own click handler only maps the last panel of a par(mfrow) plot, so send the pixel
   $(document).on('click', '#g_nxn img', function(e) { Shiny.setInputValue('g_nxnclick', {coords_css: {x: e.offsetX, y: e.offsetY}}, {priority: 'event'}); });
+  $(document).on('click', '#g_pairs img', function(e) { Shiny.setInputValue('g_pairclick', {coords_css: {x: e.offsetX, y: e.offsetY}}, {priority: 'event'}); });
   $(document).on('click', '#g_ldstrip img', function(e) { Shiny.setInputValue('g_ldclick', {coords_css: {x: e.offsetX, y: e.offsetY}}, {priority: 'event'}); });
   $(document).on('dblclick', '#g_review img', function(e) { Shiny.setInputValue('g_revdbl', {coords_css: {x: e.offsetX, y: e.offsetY}}, {priority: 'event'}); });
   $(document).on('click', '#cmp_ok', function() { Shiny.setInputValue('g_cmp_set', {kx: val('cmp_kxn'), ky: val('cmp_kyn')}, {priority: 'event'}); });
@@ -116,7 +120,7 @@ PIPE_CSS <- "
   text-align: left; font-weight: normal; box-shadow: 0 2px 8px rgba(0,0,0,.3); }
 #g_step .radio input:focus-visible + span { outline: 2px solid #2c7be5; outline-offset: 4px; }
 "
-GATE_AXES <- list(debris = c("FSC-A", "SSC-A"), singlet = c("FSC-A", "FSC-H"), live = c(NA, NA))   # live = LIVE/DEAD channel vs st$live_y
+GATE_AXES <- list(debris = c("FSC-A", "SSC-A"), singlet = c("FSC-A", "FSC-H"), live = c(NA, NA), beads = c("FSC-A", NA))   # live = LIVE/DEAD channel vs st$live_y; beads = FSC-A vs st$beads$y
 TEMPLATE_DIR <- normalizePath(Sys.getenv("DLS_TEMPLATES", "templates"))   # macOS app: ~/Library/Application Support/Pear/templates
 MERGED <- "Concatenated (all stained files)"
 DOT_SIZES <- c("Fine (½ screen pixel)" = "0.5", "Small (1 screen pixel)" = "1", "Medium (2 pixels)" = "2", "Large (3 pixels)" = "3")
@@ -208,7 +212,9 @@ gate_ui <- function() sidebarLayout(
     radioButtons("g_step", "Step", choiceNames = step_choices(), choiceValues = unname(STEPS)),
     selectInput("g_dot", "Dot size (all plots)", DOT_SIZES, selected = "1"),
     conditionalPanel("['debris','singlet','live'].indexOf(input.g_step) >= 0",
-      conditionalPanel("input.g_step == 'live'", selectInput("g_livey", "Y axis (kept for this experiment)", NULL)),
+      conditionalPanel("input.g_step == 'live'", selectInput("g_livey", "Y axis (kept for this experiment)", NULL),
+        selectInput("g_ldcof", "Viability dye cofactor", COFACTORS),
+        helpText("The other markers' cofactors are chosen in the Cofactors step, on live cells.")),
       selectInput("g_file", "Gate on", choices = MERGED),
       helpText("Click to add vertices (magenta; the polygon closes itself). 'Concatenated' sets the gate for every file;",
                "a batch (study) sets that batch's gate (orange); a single file sets an override for that file only (or double-click it in Review all files)."),
@@ -268,7 +274,8 @@ gate_server <- function(input, output, session) {
     tryCatch(write_workspace(g$dir, st, g$study), error = function(e) showNotification(paste(WS_FILE, "not saved:", conditionMessage(e)), type = "warning")) }
   ldch <- function() { p <- g$st$panel; if ("Viability" %in% names(p)) p[["Viability"]] else NA_character_ }
   nxp <- function() g$st$panel[names(g$st$panel) != "Viability"]   # N x N markers: viability is corrected in the Live step
-  axes <- function(step) if (step == "live") c(ldch(), g$st$live_y) else GATE_AXES[[step]]
+  axes <- function(step) if (step == "live") c(ldch(), g$st$live_y) else if (step == "beads") c("FSC-A", g$st$beads$y %||% "SSC-A") else GATE_AXES[[step]]
+  default_ref <- function(st) { p <- st$tree$population; head(c(p[grepl("^CD45\\b", p, ignore.case = TRUE)], ""), 1) }
   marker_ch <- function() c(setNames(g$st$panel, names(g$st$panel)), setNames(SCATTER, SCATTER))   # label -> channel
   ch_label <- function(ch) { m <- marker_ch(); names(m)[match(ch, m)] %||% ch }
   cof_of <- function(v) if (v %in% SCATTER) NA else g$st$cof[[if (v %in% names(g$st$panel)) g$st$panel[[v]] else v]]   # marker or channel
@@ -359,7 +366,7 @@ gate_server <- function(input, output, session) {
       st$figs <- lapply(st$figs, fig_unhide); for (n in names(st$strats)) st$strats[[n]]$figs <- lapply(st$strats[[n]]$figs, fig_unhide)
       g$st <- st; save_st()
     })
-    updateSelectInput(session, "g_file", choices = file_choices())
+    updateSelectInput(session, "g_file", choices = file_choices()); updateSelectInput(session, "g_ovl", choices = ovl_choices(), selected = "")
     mc <- marker_ch(); updateSelectInput(session, "g_livey", choices = mc[!(mc %in% ldch())], selected = g$st$live_y)
     g$open <- "Live"; g$hsel <- NULL; g$tsample <- MERGED; g$loaded <- g$loaded + 1
     tot <- attr(g$M, "total")
@@ -408,6 +415,11 @@ gate_server <- function(input, output, session) {
     if ("Viability" %in% names(st$panel)) gs$live <- suggest_live(x, sing, st$cof, st$panel[["Viability"]], st$live_y)
     gs
   }
+  observe({ req(g$st, !is.na(ldch())); v <- g$st$cof[[ldch()]]   # kept in step with the Cofactors step and the axis scale panel
+    if (!isTRUE(all.equal(suppressWarnings(as.numeric(isolate(input$g_ldcof))), v)))
+      updateSelectInput(session, "g_ldcof", choices = sort(unique(c(COFACTORS, v))), selected = v) })
+  observeEvent(input$g_ldcof, { req(g$st, !is.na(ldch())); v <- as.numeric(input$g_ldcof)
+    if (is.finite(v) && !isTRUE(all.equal(g$st$cof[[ldch()]], v))) mod_st(function(st) recof(st, ldch(), v)) }, ignoreInit = TRUE)
   observeEvent(input$g_livey, { req(g$st, nzchar(input$g_livey)); if (!identical(g$st$live_y, input$g_livey)) { st <- g$st; st$live_y <- input$g_livey; g$st <- st; save_st() } })
 
   output$g_main <- renderUI({   # rebuilt only on load / step change, never on gate edits (would reset inputs mid-drag)
@@ -418,12 +430,14 @@ gate_server <- function(input, output, session) {
             actionButton("g_prev", "◀ Prev"), actionButton("g_next", "Next ▶"),
             selectInput("g_cofy", "Y axis", isolate(marker_ch()), selected = isolate(input$g_cofy) %||% cof_y()),
             if (length(isolate(g$study))) selectInput("g_cofsrc", "Events from", isolate(c(list(MERGED), batch_group())), isolate(g$tsample), width = 260)),
-        helpText("Click the panel with the best transform: negatives a tight symmetric cloud around 0, positives separated,",
+        helpText("Live stained cells. Click the panel with the best transform: negatives a tight symmetric cloud around 0, positives separated,",
                  "no 'pinched' band at 0 (cofactor too low) or squashed populations (too high). Red box = current choice.",
+                 "Suggested = the wider of the unstained's and the stained live cells' negatives (spillover spreading widens them).",
                  if (length(isolate(g$study))) "One cofactor per marker for the whole study: a choice made on one batch applies to every batch."),
-        div(style = "margin-bottom:10px", actionButton("g_cofsugg", "Re-suggest from the unstained", title = if (length(isolate(g$study)))
-              "Batch shown: its unstained files. Concatenated: each batch's suggestion, the widest per marker (a too-small cofactor splits a broad negative)"),
-            actionButton("g_cofuse", "Use suggested for all markers", title = "Gates keep their raw-intensity edges")),
+        div(style = "margin-bottom:10px", actionButton("g_cofuse", "Accept all suggested", class = "btn-primary", title = "Gates keep their raw-intensity edges"),
+            actionButton("g_cofsugg", "Re-suggest", title = if (length(isolate(g$study)))
+              "Batch shown: its unstained files and live cells. Concatenated: each batch's unstained suggestion and all live cells, the widest per marker (a too-small cofactor splits a broad negative)"
+              else "From the unstained files and the live stained cells, the wider per marker")),
         fluidRow(lapply(seq_along(COFACTORS), function(i) column(3, plotOutput(paste0("g_cf", i), height = 320, click = paste0("g_cfc", i))))),
         tableOutput("g_coftab")),
       debris = tagList(fluidRow(
@@ -442,17 +456,22 @@ gate_server <- function(input, output, session) {
           h4("2. Live gate")),
         plotOutput("g_gplot", width = 640, height = 640, click = "g_gclick"), textOutput("g_gtext")),
       nxn = tagList(
-        helpText("Every marker against every other (Viability excluded: corrected in the Live step), Live events of the concatenated",
-                 "sample at the chosen cofactors. Good unmixing: populations",
-                 "sit square to the dotted zero lines. A diagonal smear, a negative that bends or fans out, or a population",
-                 "below zero = spillover / unmixing error for that pair. Upper triangle: cosine similarity of the two",
-                 "fluorophores' spectra (red ≥ 0.90: some spread there is expected).",
+        radioButtons("g_nxnview", NULL, inline = TRUE, selected = isolate(input$g_nxnview) %||% "pairs",
+                     setNames(c("pairs", "all"), c(sprintf("The %d pairs most at risk (%s cells each)", PAIR_N, format(PAIR_EVENTS, big.mark = ",")),
+                                                   sprintf("Every pair (%s cells)", format(NXN_EVENTS, big.mark = ","))))),
+        helpText("Live events of the concatenated sample at the chosen cofactors (Viability excluded: corrected in the Live step).",
+                 "Good unmixing: populations sit square to the dotted zero lines. A diagonal smear, a negative that bends or fans out,",
+                 "or a population below zero = spillover / unmixing error for that pair."),
+        helpText("Most at risk = highest spread predicted from the spectra (AutoSpectral's hotspot matrix), then the most similar",
+                 "spectra (cosine similarity; ≥ 0.90: some spread is expected). Every pair: the upper triangle gives the similarity.",
                  strong("Click a plot to correct that pair"), "(post-unmixing compensation; magenta frame = corrected)."),
         comp_warn(),
         div(style = "display:flex;gap:16px;align-items:center",
             checkboxInput("g_comp_on", "Apply post-unmixing correction (untick = AutoSpectral as is)", !isFALSE(st$comp_on)),
             actionButton("g_comp_clear", "Clear all corrections"), uiOutput("g_comp_n", inline = TRUE)),
-        div(style = "overflow:auto;max-height:85vh", plotOutput("g_nxn", width = NXN_PX * length(isolate(nxp())), height = NXN_PX * length(isolate(nxp())),))),
+        conditionalPanel("input.g_nxnview == 'pairs'", uiOutput("g_pairs_ui")),
+        conditionalPanel("input.g_nxnview == 'all'",
+          div(style = "overflow:auto;max-height:85vh", plotOutput("g_nxn", width = NXN_PX * length(isolate(nxp())), height = NXN_PX * length(isolate(nxp())))))),
       tree = tagList(fluidRow(
         column(8,
           div(style = "display:flex;gap:12px;align-items:end;flex-wrap:wrap",
@@ -464,6 +483,7 @@ gate_server <- function(input, output, session) {
               selectInput("g_axy", "Y", isolate(c(axis_choices(), HIST)), isolate(axes_for(g$open))[2], width = 170),
               div(style = "margin-bottom:15px", actionButton("g_flip", "⇄ Flip X / Y", title = "Swap the axes; gates are shown and edited transposed")),
               selectInput("g_ptype", "Plot", c("Pseudocolour" = "pseudo", "Contour + outliers" = "contour"), width = 170),
+              selectInput("g_ovl", "Overlay a control (red contours)", isolate(ovl_choices()), isolate(input$g_ovl) %||% "", width = 260),
               div(style = "margin-bottom:15px", strong("New gate: "),
                   actionButton("g_drect", "▭ Rectangle"), actionButton("g_dpoly", "✎ Polygon"), actionButton("g_dquad", "✛ Quadrant"),
                   actionButton("g_dcut", "⊢ Cut from this sample",
@@ -471,12 +491,12 @@ gate_server <- function(input, output, session) {
               div(style = "margin-bottom:15px", actionButton("g_lfig", "+ Send to Figures", title = "Adds this plot (with its histogram overlays) to the figure open in the Figures tab"))),
           uiOutput("g_crumb"),
           plotly::plotlyOutput("g_biv", width = paste0(TREE_W, "px"), height = paste0(TREE_H, "px")),
-          uiOutput("g_tnote"), uiOutput("g_hopts"), uiOutput("g_ascale"),
-          helpText("Click an axis name to plot another marker on it (Y: or a histogram of X); click an axis's numbers to rescale it",
-                   "(range, and the arcsinh cofactor = width of the linear region around 0)."),
+          uiOutput("g_axsliders"), uiOutput("g_tnote"), uiOutput("g_hopts"), uiOutput("g_ascale"),
+          helpText("Click an axis name to plot another marker on it (Y: or a histogram of X); click an axis's numbers to set its range."),
           helpText("Rectangle / Polygon: click the button, then drag on the plot (polygon = draw the outline freehand), then name it.",
                    "Drag a gate or its edges to adjust; an edge dragged to the plot border is unbounded.",
                    "Quadrant: placed at the density valleys of the events shown.",
+                   "Overlay a control: an FMO or the unstained as red contours over the sample shown, gated the same way, to place the gate edge.",
                    "Cut from this sample: with a control shown, makes a gate of everything above a percentile of the control",
                    "(99.5th by default), i.e. about 0.5% of the control counts as positive.",
                    "Every gate applies to every file; fix single files in Review all files.")),
@@ -498,10 +518,26 @@ gate_server <- function(input, output, session) {
             if (length(isolate(g$study))) selectInput("g_revset", "Show", isolate(rev_sets()), isolate(g$bsel) %||% "*", width = 260),
             helpText(style = "margin-bottom:15px", "50,000 events per file (or batch). Double-click one to edit its gate (magenta = file override, orange = batch gate).")),
         uiOutput("g_review_ui")),
-      run = tagList(actionButton("g_run", "Gate every file", class = "btn-primary"),
-                    helpText("Writes (for the open strategy; strategies after the first in _gating/<name>/) _gating/counts.csv (count, parent count, % of parent,",
-                             "% of Live, % of all events), frequencies.csv (one row per file, one column per population: % of parent), mfi.csv,",
-                             "gates_used.csv (every gate per file), cofactors.csv, labels/*.rds"),
+      run = tagList(
+        fluidRow(
+          column(4, selectInput("g_refpop", "Also give % of", c("(none)" = "", st$tree$population), st$ref_pop %||% default_ref(st), width = "100%"),
+                 helpText("e.g. CD45+: each population below it as % of it (frequencies_of_<name>.csv). % of parent and % of Live are always written.")),
+          column(4, selectizeInput("g_exppops", "Export as FCS", c("Live" = "live", st$tree$population), st$export_pops, multiple = TRUE, width = "100%",
+                                   options = list(placeholder = "none")),
+                 helpText("Each file's events in these populations, to _gating/export/<population>/, e.g. live CD45+ for UMAP or FlowSOM in OMIQ, FlowJo or R.")),
+          column(4, checkboxInput("g_beads", "Counting beads: give cells per µL", isTRUE(st$beads$on)),
+                 conditionalPanel("input.g_beads",
+                   div(style = "display:flex;gap:6px", numericInput("g_beadn", "Beads per tube", st$beads$n %||% NA, min = 1, width = "50%"),
+                       numericInput("g_beadvol", "Sample volume (µL)", st$beads$vol %||% NA, min = 0.001, width = "50%"))))),
+        conditionalPanel("input.g_beads", div(style = "border:1px solid #ddd;border-radius:6px;padding:8px 12px;margin-bottom:10px",
+          strong("Bead gate"), helpText("All events, concatenated sample. Click the corners around the beads, then Save gate. Make sure the Debris gate leaves the beads out."),
+          div(style = "display:flex;gap:10px;align-items:end", selectInput("g_beady", "Y axis", isolate(marker_ch()), st$beads$y %||% "SSC-A", width = 200),
+              actionButton("g_bclear", "Clear"), actionButton("g_bsave", "Save gate", class = "btn-success")),
+          plotOutput("g_bplot", width = 480, height = 480, click = "g_bclick"), textOutput("g_btext"))),
+        actionButton("g_run", "Gate every file", class = "btn-primary"),
+        helpText("Writes to _gating/ (strategies after the first: _gating/<name>/): counts.csv (count, % of parent, % of Live, % of all events),",
+                 "frequencies.csv (% of parent: one row per file, one column per population), frequencies_of_live.csv, mfi.csv,",
+                 "gates_used.csv (every gate per file), cofactors.csv, labels/*.rds"),
                     uiOutput("g_runcomp"), uiOutput("g_written"), tableOutput("g_counts"))
     )
   })
@@ -509,13 +545,20 @@ gate_server <- function(input, output, session) {
   # ---- cofactors ----
   cof_y <- function() if ("CD3" %in% names(g$st$panel)) g$st$panel[["CD3"]] else "SSC-A"
   cof_rel <- reactive(if (is.null(input$g_cofsrc) || input$g_cofsrc == MERGED || !is_rel(input$g_cofsrc)) NULL else input$g_cofsrc)
-  cof_data <- reactive({ req(g$st); rel <- cof_rel(); x <- if (is.null(rel)) cx(g$M) else file_all(rel)
-    x[in_gate(x, (if (is.null(rel)) g$st$gates else gates_for(g$st, rel))$debris, g$st$cof), , drop = FALSE] })
-  observeEvent(input$g_cofsugg, { req(g$st); ur <- g$st$unstained_raw; grp <- g$s$batch[match(names(ur), g$s$path)]
+  # live stained cells (concatenated, or one batch's), through their scatter / live gates
+  cof_data <- reactive({ req(g$st); rel <- cof_rel(); if (is.null(rel)) return(merged_live())
+    x <- file_all(rel); x[scatter_steps(x, gates_for(g$st, rel), g$st$cof)$live, , drop = FALSE] })
+  cof_suggest <- function(quiet = FALSE) { ur <- g$st$unstained_raw; grp <- g$s$batch[match(names(ur), g$s$path)]
     grp[is.na(grp)] <- ""; b <- batch_of(cof_rel()); if (!is.null(b)) { ur <- ur[grp == b]; grp <- grp[grp == b] }
-    if (!length(ur)) return(showNotification("No unstained files to suggest from here.", type = "warning"))
-    mod_st(function(st) { st$cof_sugg <- suggest_widest(ur, grp, unname(st$panel)); st })
-    showNotification(sprintf("Suggested cofactors from %s.", if (is.null(b)) sprintf("%d unstained file(s), widest per marker", length(ur)) else paste("batch", b))) })
+    ch <- unname(g$st$panel); x <- cof_data()
+    if (nrow(x) < 1000 && !length(ur)) return(if (!quiet) showNotification("No unstained files or live cells to suggest from here.", type = "warning"))
+    us <- if (length(ur)) suggest_widest(ur, grp, ch) else setNames(rep(1000, length(ch)), ch)   # no unstained: the stained cells alone
+    sg <- combine_cof(us, if (nrow(x) >= 1000) suggest_cofactor_stained(x, ch) else NULL)
+    if (!identical(g$st$cof_sugg[ch], sg)) mod_st(function(st) { st$cof_sugg[ch] <- sg; st })
+    if (!quiet) showNotification(sprintf("Suggested from %s%s, the wider per marker.", if (length(ur)) sprintf("%d unstained file(s) and ", length(ur)) else "",
+                                         if (is.null(b)) "the live stained cells" else paste("batch", b, "live cells"))) }
+  observeEvent(input$g_cofsugg, { req(g$st); cof_suggest() })
+  observeEvent(list(input$g_step, g$loaded), if (identical(input$g_step, "cof") && !is.null(g$st)) cof_suggest(quiet = TRUE))   # each visit: from the gates as they are now
   observeEvent(input$g_cofuse, { req(g$st); mod_st(function(st) { for (ch in unname(st$panel)) st <- recof(st, ch, st$cof_sugg[[ch]]); st }) })
   lapply(seq_along(COFACTORS), function(i) {
     output[[paste0("g_cf", i)]] <- renderPlot({
@@ -542,14 +585,30 @@ gate_server <- function(input, output, session) {
   })
 
   output$g_nxn <- renderPlot({
-    req(g$st); x <- merged_live(); validate(need(nrow(x) >= 100, "Fewer than 100 Live events: set the Debris / Singlets / Live gates first."))
+    req(g$st, input$g_nxnview == "all"); x <- merged_live(); validate(need(nrow(x) >= 100, "Fewer than 100 Live events: set the Debris / Singlets / Live gates first."))
     x <- x[sample(nrow(x), min(NXN_EVENTS, nrow(x))), , drop = FALSE]; p <- nxp(); K <- comp_of(g$st)
     nxn_plot(sapply(p, function(ch) asinh(x[, ch] / g$st$cof[[ch]])), paste0(names(p), "\n", sub("-A$", "", p)), spectra_cosine(g$qcdir %||% g$dir, p),
              if (!is.null(K)) K[p, p, drop = FALSE])
   })
+  pairs <- reactive({ req(g$st); p <- nxp(); r <- risky_pairs(read_spectra(g$qcdir %||% g$dir), unname(p))
+    if (!is.null(r)) head(r, PAIR_N) })
+  output$g_pairs_ui <- renderUI({ r <- pairs()
+    if (is.null(r)) return(helpText(strong("No spectra in this folder"), "(_AutoSpectral_QC/fluorophore_spectra_used.csv, written by 1. Unmix), so the pairs at risk",
+                                   "can't be ranked: use 'Every pair'."))
+    plotOutput("g_pairs", width = PAIR_PX * PAIR_COLS, height = PAIR_PX * ceiling(nrow(r) / PAIR_COLS)) })
+  output$g_pairs <- renderPlot({
+    req(input$g_nxnview == "pairs"); r <- pairs(); req(r); x <- merged_live()
+    validate(need(nrow(x) >= 100, "Fewer than 100 Live events: set the Debris / Singlets / Live gates first."))
+    x <- x[sample(nrow(x), min(PAIR_EVENTS, nrow(x))), , drop = FALSE]; ch <- unique(c(r$a, r$b))
+    v <- sapply(setNames(ch, ch), function(c) asinh(x[, c] / g$st$cof[[c]])); K <- comp_of(g$st)
+    pair_grid(v, r, setNames(paste0(ch_label(ch), " (", sub("-A$", "", ch), ")"), ch), if (!is.null(K)) K[ch, ch, drop = FALSE], PAIR_COLS)
+  })
+  observeEvent(input$g_pairclick, { r <- pairs(); req(r); cc <- input$g_pairclick$coords_css
+    k <- floor(cc$y / PAIR_PX) * PAIR_COLS + floor(cc$x / PAIR_PX) + 1; req(floor(cc$x / PAIR_PX) < PAIR_COLS, k <= nrow(r))
+    open_cmp(r$a[k], r$b[k], live_idx()) })
   output$g_ldstrip <- renderPlot({
     req(g$st, !is.na(ldch())); r <- sing_idx(); validate(need(length(r) >= 100, "Fewer than 100 Singlets: set the Debris / Singlets gates first."))
-    x <- cx(g$M[sample(r, min(NXN_EVENTS, length(r))), , drop = FALSE]); p <- nxp(); ld <- ldch()
+    x <- cx(g$M[sample(r, min(LD_EVENTS, length(r))), , drop = FALSE]); p <- nxp(); ld <- ldch()
     ld_strip(sapply(unname(p), function(ch) asinh(x[, ch] / g$st$cof[[ch]])), asinh(x[, ld] / g$st$cof[[ld]]), names(p), ld, comp_of(g$st), LD_COLS)
   })
 
@@ -610,7 +669,7 @@ gate_server <- function(input, output, session) {
   # data for a step: concatenated sample or that file's 50k subsample, restricted to the parent gate
   step_data <- function(step, rel) {
     x <- if (is.null(rel)) cx(g$M) else if (is_brel(rel)) file_all(rel) else file_x(rel)
-    x <- x[x[, "FSC-A"] < SAT & x[, "SSC-A"] < SAT & x[, "FSC-A"] > 0, , drop = FALSE]
+    if (step != "beads") x <- x[x[, "FSC-A"] < SAT & x[, "SSC-A"] < SAT & x[, "FSC-A"] > 0, , drop = FALSE]   # beads: every event, as Run counts them
     gs <- if (is.null(rel)) g$st$gates else gates_for(g$st, rel)
     if (step %in% c("singlet", "live")) x <- x[in_gate(x, gs$debris, g$st$cof), , drop = FALSE]
     if (step == "live") x <- x[in_gate(x, gs$singlet, g$st$cof), , drop = FALSE]
@@ -655,6 +714,7 @@ gate_server <- function(input, output, session) {
     observeEvent(input[[paste0(id, "suggest")]], {
       if (step_r() == "live" && is.na(ldch())) return(showNotification("No viability dye in this panel.", type = "warning"))
       x <- dat()$x; s <- step_r()
+      if (s == "beads") return(showNotification("Click the corners around the bead cloud.", type = "warning"))
       gs <- switch(s, debris = suggest_debris(x), singlet = suggest_singlet(x, rep(TRUE, nrow(x))),
                    live = suggest_live(x, rep(TRUE, nrow(x)), g$st$cof, ldch(), g$st$live_y))
       poly(gs[c("x", "y")])
@@ -680,6 +740,14 @@ gate_server <- function(input, output, session) {
     if (!is.null(g$st$gate_batch[[batch_of(rel)]][[step]])) BATCH_COL else "black"
   scatter_editor("g_g", reactive(input$g_step), cur_rel)
   scatter_editor("g_m", reactive(g$ed$level), reactive(g$ed$rel))
+  scatter_editor("g_b", reactive(if (identical(input$g_step, "run") && isTRUE(input$g_beads)) "beads" else "none"), reactive(NULL))   # Run: counting beads
+  # Run settings, saved with the analysis
+  set_st <- function(k, v) if (!is.null(g$st) && !identical(g$st[[k]], v)) mod_st(function(st) { st[[k]] <- v; st })
+  observeEvent(input$g_refpop, set_st("ref_pop", if (nzchar(input$g_refpop)) input$g_refpop), ignoreInit = TRUE)
+  observeEvent(input$g_exppops, set_st("export_pops", as.character(input$g_exppops)), ignoreInit = TRUE, ignoreNULL = FALSE)
+  observeEvent(list(input$g_beads, input$g_beadn, input$g_beadvol, input$g_beady), { req(g$st, !is.null(input$g_beads))
+    num <- function(v) if (is.numeric(v) && length(v) == 1 && is.finite(v)) v
+    set_st("beads", list(on = isTRUE(input$g_beads), n = num(input$g_beadn), vol = num(input$g_beadvol), y = input$g_beady %||% "SSC-A")) }, ignoreInit = TRUE)
 
   # ---- gating tree: open a population, pick X / Y, draw named gates; children listed on the right ----
   axis_choices <- function() c(names(g$st$panel)[names(g$st$panel) != "Viability"], SCATTER)
@@ -722,6 +790,16 @@ gate_server <- function(input, output, session) {
       batch_group(), Filter(length, list(`Stained samples` = grp(s$rel[!s$unstained & !fmo]), FMO = grp(s$rel[fmo]), Unstained = grp(s$rel[s$unstained]))))
   }
   pop_mask <- function(p, M, n) if (p == "Live") rep(TRUE, n) else M[, p]
+  # control overlay (gating tree): FMOs and unstained first, then the other stained files
+  ovl_choices <- function() { s <- g$s; if (is.null(s)) return(c("None" = ""))
+    fmo <- grepl("FMO", basename(s$rel), ignore.case = TRUE) & !s$unstained; grp <- function(r) if (length(r)) setNames(r, r)
+    c(list(None = ""), Filter(length, list(FMO = grp(s$rel[fmo]), Unstained = grp(s$rel[s$unstained]), `Other samples` = grp(s$rel[!s$unstained & !fmo])))) }
+  # events of population p in control file rel (its 50k subsample), through its own gates as Run gates it
+  ctrl_pop <- function(rel, p) { st <- g$st; x <- file_x(rel); key <- live_key(st, rel); gm <- geom_for(st, rel)
+    live <- memo(paste0("ovl_x", rel), key, function() x[scatter_steps(x, gates_for(st, rel), st$cof)$live, , drop = FALSE])
+    M <- memo(paste0("ovl_M", rel), c(key, list(st$tree, gm)), function() gate_tree(live, st$tree, gm, st))
+    if (p != "Live" && !(p %in% colnames(M))) return(live[0, , drop = FALSE])
+    live[pop_mask(p, M, nrow(live)), , drop = FALSE] }
   mod_st <- function(f) { st <- g$st; st <- f(st); g$st <- st; save_st() }
 
   # remembered axes per opened population; else the axes its first child gate was drawn on
@@ -820,7 +898,7 @@ gate_server <- function(input, output, session) {
     m <- pop_mask(p, M, nrow(x)); if (sum(m) < 20) return(NULL)
     list(x = rng(axis_val(x, xa, g$st)[m]), y = rng(axis_val(x, ya, g$st)[m]))
   }
-  gate_plotly <- function(src, xv, yv, xa, ya, rows, geom, ovr = character(), title = "", size = c(TREE_W, TREE_H), lim = NULL, ptype = "pseudo", bovr = character()) {
+  gate_plotly <- function(src, xv, yv, xa, ya, rows, geom, ovr = character(), title = "", size = c(TREE_W, TREE_H), lim = NULL, ptype = "pseudo", bovr = character(), ovl = NULL) {
     xr <- lim$x %||% rng(xv); yr <- lim$y %||% rng(yv); u <- c(xr, yr); shapes <- list(); who <- character(); role <- character(); ann <- list()
     for (gid in unique(rows$gid)) {
       gm <- geom[[gid]]; r1 <- rows[rows$gid == gid, ]; if (is.null(gm)) next
@@ -847,6 +925,8 @@ gate_server <- function(input, output, session) {
                 xref = "x", yref = "y", x = xr[1], y = yr[2], sizex = diff(xr), sizey = diff(yr), sizing = "stretch", xanchor = "left", yanchor = "top", layer = "below")
     p <- plotly::plot_ly(x = xr, y = yr, type = "scatter", mode = "markers", marker = list(size = 1, opacity = 0), hoverinfo = "none", source = src)   # invisible: sets up the axes
     if (!is.null(ct)) p <- plotly::add_trace(p, x = ct$x, y = ct$y, type = "scatter", mode = "lines", line = list(color = "black", width = .8), hoverinfo = "none", inherit = FALSE)
+    if (length(ovl$x) >= 50) { oc <- contour_overlay(ovl$x, ovl$y, u, probs = c(.02, .1, .3, .5, .7, .9))   # control: red contours over the events
+      p <- plotly::add_trace(p, x = oc$x, y = oc$y, type = "scatter", mode = "lines", line = list(color = "#d62728", width = 1.4), hoverinfo = "none", inherit = FALSE) }
     p |>
       plotly::layout(xaxis = c(list(title = ptxt(xa), range = xr, zeroline = FALSE, showgrid = FALSE, fixedrange = TRUE), ply_ticks(xa, xr)),
                      yaxis = c(list(title = ptxt(ya), range = yr, zeroline = FALSE, showgrid = FALSE, fixedrange = TRUE), ply_ticks(ya, yr)),
@@ -929,9 +1009,14 @@ gate_server <- function(input, output, session) {
     v <- biv_view(); xa <- input$g_axx; ya <- input$g_axy
     cl <- if (!is.null(d$rel)) concat_lim(g$open, xa, ya)
     lim <- list(x = user_lim(xa) %||% cl$x, y = user_lim(ya) %||% cl$y); lim <- lim[!vapply(lim, is.null, TRUE)]
+    ov <- NULL; ovr <- input$g_ovl %||% ""
+    if (nzchar(ovr) && is_rel(ovr)) { o <- ctrl_pop(ovr, g$open)
+      ov <- list(x = axis_val(o, xa, g$st), y = axis_val(o, ya, g$st))
+      if (nrow(o) < 50) showNotification(sprintf("%s has only %d %s events: too few for contours.", basename(ovr), nrow(o), g$open), type = "warning", id = "ovl_few") }
     gate_plotly("biv", axis_val(x, xa, g$st), axis_val(x, ya, g$st), xa, ya, v$rows, v$geom,
-                title = sprintf("%s  (%s, %s events shown)", g$open, tree_label(d$rel), format(nrow(x), big.mark = ",")),
-                lim = if (length(lim)) lim, ptype = input$g_ptype %||% "pseudo", bovr = bovr_of(g$st, scope_rel())) |>
+                title = sprintf("%s  (%s, %s events shown)%s", g$open, tree_label(d$rel), format(nrow(x), big.mark = ","),
+                                if (length(ov$x) >= 50) sprintf("  · red: %s (%s events)", basename(ovr), format(length(ov$x), big.mark = ",")) else ""),
+                lim = if (length(lim)) lim, ptype = input$g_ptype %||% "pseudo", bovr = bovr_of(g$st, scope_rel()), ovl = ov) |>
       htmlwidgets::onRender(AXIS_CLICK_JS)
   })
   observeEvent(suppressWarnings(plotly::event_data("plotly_relayout", source = "biv")), {
@@ -963,10 +1048,7 @@ gate_server <- function(input, output, session) {
         numericInput("g_asmin", "Minimum (raw)", if (length(r)) f(r[1]) else NA, width = 130),
         numericInput("g_asmax", "Maximum (raw)", if (length(r)) f(r[2]) else NA, width = 130),
         div(style = "margin-bottom:15px", actionButton("g_asset", "Apply range"), actionButton("g_asauto", "Auto range"))),
-      if (!sc) tagList(sliderInput("g_ascof", "Cofactor (width of the linear region around 0; changes this channel everywhere, gates keep their raw edges)",
-                                   100, 20000, cof_of(v), step = 100, width = "100%"),
-                       helpText("Lower = negatives spread out and bright cells further apart; higher = negatives squeezed into a tight band.",
-                                "Also the cofactor of step 1 (Cofactors) for this marker.")))
+      if (!sc) helpText("To compress or spread the negatives, use the slider under the plot."))
   })
   observeEvent(input$g_asclose, g$ascale <- NULL)
   as_var <- function() { req(g$ascale); input[[paste0("g_ax", g$ascale)]] }
@@ -975,10 +1057,25 @@ gate_server <- function(input, output, session) {
       return(showNotification("Range: two numbers, minimum below maximum (raw intensity, as on the axis).", type = "error"))
     mod_st(function(st) { st$axrange[[v]] <- r; st }) })
   observeEvent(input$g_asauto, { v <- as_var(); mod_st(function(st) { st$axrange[[v]] <- NULL; st }) })
-  ascof <- debounce(reactive(input$g_ascof), 700)
-  observeEvent(ascof(), { v <- as_var(); req(!(v %in% SCATTER), is.finite(ascof()), ascof() > 0); ch <- g$st$panel[[v]]
-    if (!isTRUE(all.equal(g$st$cof[[ch]], ascof()))) mod_st(function(st) recof(st, ch, ascof())) },
-    ignoreInit = TRUE)
+  # ---- axis sliders under the gating plot: compress / spread the negatives of a marker axis (its arcsinh cofactor, like
+  # FlowJo's width basis). One notch = one step of COF_STEPS; changes that marker everywhere, gates keep their raw edges.
+  cof_step <- function(v) which.min(abs(log(COF_STEPS / v)))
+  output$g_axsliders <- renderUI({
+    input$g_step; g$loaded; st <- isolate(g$st); req(st, input$g_axx, input$g_axy)   # not on every gate edit: would reset a slider mid-drag
+    one <- function(a, v) if (!(v %in% SCATTER) && v != HIST && v %in% names(st$panel)) div(class = "ax-slider",
+      div(style = "display:flex;align-items:center;gap:8px;max-width:560px;font-size:12px", strong(style = "width:110px", sprintf("%s (%s) negatives", v, toupper(a))),
+          span(style = "color:#667", "spread out"),
+          div(style = "flex:1", sliderInput(paste0("g_axs", a), NULL, 1, length(COF_STEPS), isolate(cof_step(cof_of(v))), step = 1, ticks = FALSE, width = "100%")),
+          span(style = "color:#667", "compressed")))
+    div(style = "margin:4px 0 0 55px", tags$style(".ax-slider .irs-single, .ax-slider .irs-min, .ax-slider .irs-max { display: none; } .ax-slider .form-group { margin-bottom: 0; }"),
+        one("x", input$g_axx), one("y", input$g_axy))
+  })
+  lapply(c("x", "y"), function(a) {
+    s <- debounce(reactive(input[[paste0("g_axs", a)]]), 350)
+    observeEvent(s(), { v <- input[[paste0("g_ax", a)]]; req(g$st, v, v %in% names(g$st$panel)); k <- s(); req(is.numeric(k), k >= 1, k <= length(COF_STEPS))
+      ch <- g$st$panel[[v]]; new <- COF_STEPS[k]
+      if (cof_step(g$st$cof[[ch]]) != k) mod_st(function(st) recof(st, ch, new)) }, ignoreInit = TRUE)
+  })
   draw_mode <- function(m) plotly::plotlyProxyInvoke(plotly::plotlyProxy("g_biv", session), "relayout", list(dragmode = m))
   # histogram (Y = HIST): gates are drawn on two-marker plots only
   is_hist <- function() if (identical(input$g_axy, HIST)) { showNotification("Gates are drawn on two-marker plots: click the Y axis name and pick a marker.", type = "warning"); TRUE } else FALSE
@@ -1268,7 +1365,8 @@ gate_server <- function(input, output, session) {
       fw <- attr(cn, "freq"); fw$file <- basename(fw$file)
       output$g_counts <- renderTable(fw, digits = 2, na = "")
       wr <- attr(cn, "written"); output$g_written <- renderUI(div(style = "margin:8px 0", strong(sprintf("Written to %s:", dirname(wr[1]))),
-        tags$ul(lapply(basename(wr), function(f) tags$li(if (f == "labels") sprintf("labels/ (%d .rds, one per file)", length(list.files(wr[length(wr)]))) else f))),
+        tags$ul(lapply(basename(wr), function(f) tags$li(if (f == "labels") sprintf("labels/ (%d .rds, one per file)", length(list.files(wr[length(wr)])))
+          else if (f == "export") sprintf("export/ (%d FCS files)", length(list.files(file.path(dirname(wr[1]), "export"), recursive = TRUE))) else f))),
         strong("% of parent per file (frequencies.csv):")))
     })
     showNotification(paste("Done:", strat_out(g$dir, g$st)), duration = 15)
