@@ -37,6 +37,7 @@ is_main_block <- function(e) is.call(e) && identical(e[[1]], as.name("if")) && g
 .env <- environment()
 local({
   old <- setwd(APP_DIR); on.exit(setwd(old))
+  sys.source("storage.R", envir = .env, keep.source = FALSE)
   sys.source("spectroflo_library.R", envir = .env, keep.source = FALSE)
   if (HAVE_AUTOSPECTRAL) {
     sys.source("unmix_engine.R", envir = .env, keep.source = FALSE)

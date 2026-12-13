@@ -55,6 +55,8 @@ read_pair <- function(sf, as, n = 2e4, seed = 1) {
 rsd <- function(x) stats::mad(x)   # robust SD: 1.4826 x median absolute deviation
 
 compare_unmixings <- function(sf_dir, as_dir, n = 2e4, out_dir = file.path(as_dir, "_comparison"), progress = NULL) {
+  check_unmix_complete(as_dir)
+
   pr <- match_unmixed_files(sf_dir, as_dir)
   if (!nrow(pr)) stop("No files matched between ", sf_dir, " and ", as_dir)
   if (!any(pr$unstained)) stop("The unstained file must be in both folders: it sets each method's positivity threshold.")
@@ -99,12 +101,13 @@ compare_unmixings <- function(sf_dir, as_dir, n = 2e4, out_dir = file.path(as_di
                stringsAsFactors = FALSE)
   }))
   summ$spread_ratio <- summ$unstained_rsd_as / summ$unstained_rsd_sf
+  if (identical(out_dir, file.path(as_dir, "_comparison"))) out_dir <- output_path(as_dir, "_comparison", directory = TRUE)
   dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
-  utils::write.csv(csv_cells(per_file), file.path(out_dir, "per_file.csv"), row.names = FALSE)
-  utils::write.csv(csv_cells(summ), file.path(out_dir, "summary.csv"), row.names = FALSE)
+  write_report(per_file, output_path(out_dir, "per_file.csv"))
+  write_report(summ, output_path(out_dir, "summary.csv"))
   res <- list(pairs = pr, data = dat, channels = ch, labels = lab, thr = thr, neg = neg,
               per_file = per_file, summary = summ, out_dir = out_dir, sf_dir = sf_dir, as_dir = as_dir)
-  saveRDS(res, file.path(out_dir, "comparison.rds"))
+  atomic_write(output_path(out_dir, "comparison.rds"), function(tmp) saveRDS(res, tmp))
   res
 }
 
@@ -207,22 +210,28 @@ plot_biplots_autospectral <- function(res, file, channels, out_dir = res$out_dir
   d <- res$data[[file]]
   strip <- function(m) { colnames(m) <- sub("-A$", "", colnames(m)); m }
   asp <- AutoSpectral::get.autospectral.param("aurora", figures = FALSE)
+  f <- output_path(out_dir, paste0(title, ".jpg"))
+  stage <- private_dir(out_dir, ".pear-comparison-")
+  on.exit(unlink(stage, recursive = TRUE))
   AutoSpectral::compare.unmixed.data(list(SpectroFlo = strip(d$sf), AutoSpectral = strip(d$as)),
                                      channels = sub("-A$", "", channels), asp = asp, save = TRUE,
-                                     title = title, output.dir = out_dir)
-  file.path(out_dir, paste0(title, ".jpg"))
+                                     title = title, output.dir = stage)
+  atomic_write(f, function(tmp) {
+    if (!file.copy(file.path(stage, basename(f)), tmp)) stop("Could not save the comparison image.")
+  })
 }
 
 save_comparison_figures <- function(res, out_dir = res$out_dir, fmo_channels = NULL) {
   dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
   out <- c(
-    cell_by_cell = file.path(out_dir, "cell_by_cell.png"),
-    unstained_spread = file.path(out_dir, "unstained_spread.png"),
-    positivity = file.path(out_dir, "positivity.png"))
-  ggplot2::ggsave(out[["cell_by_cell"]], plot_cell_by_cell(res), width = 11, height = 11, dpi = 150, bg = "#fcfcfb", device = ragg::agg_png)
-  ggplot2::ggsave(out[["unstained_spread"]], plot_unstained_spread(res), width = 8, height = 7, dpi = 150, bg = "#fcfcfb", device = ragg::agg_png)
+    cell_by_cell = output_path(out_dir, "cell_by_cell.png"),
+    unstained_spread = output_path(out_dir, "unstained_spread.png"),
+    positivity = output_path(out_dir, "positivity.png"))
+  save_plot <- function(path, ...) atomic_write(path, function(tmp) ggplot2::ggsave(tmp, ...))
+  save_plot(out[["cell_by_cell"]], plot_cell_by_cell(res), width = 11, height = 11, dpi = 150, bg = "#fcfcfb", device = ragg::agg_png)
+  save_plot(out[["unstained_spread"]], plot_unstained_spread(res), width = 8, height = 7, dpi = 150, bg = "#fcfcfb", device = ragg::agg_png)
   ch <- if (is.null(fmo_channels)) res$channels else fmo_channels
-  ggplot2::ggsave(out[["positivity"]], plot_positivity(res, ch), width = 1.6 * positivity_cols(length(ch)) + 1.2,
+  save_plot(out[["positivity"]], plot_positivity(res, ch), width = 1.6 * positivity_cols(length(ch)) + 1.2,
                   height = 3.2 * positivity_rows(length(ch)) + 1.4, dpi = 150, bg = "#fcfcfb", device = ragg::agg_png)
   out
 }

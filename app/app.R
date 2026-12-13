@@ -1,8 +1,10 @@
 # Shiny front end: tab 1 unmix_engine.R (+ spectroflo_library.R), tab 2 gate_engine.R (UI in gate_ui.R), tab 3 figures.R;
 # More > Compare with SpectroFlo: compare_engine.R.  Run:  Rscript -e 'shiny::runApp("path/to/app", launch.browser = TRUE)'
+if (getRversion() < "4.4.0") stop("Pear requires R 4.4 or newer.")
 library(shiny)
 # Pear's files are UTF-8 (×, …, —): make sure R reads and shows them so, whatever locale the Mac passes in
 if (!isTRUE(l10n_info()[["UTF-8"]])) invisible(Sys.setlocale("LC_CTYPE", "en_US.UTF-8"))
+source("storage.R", local = TRUE, encoding = "UTF-8")
 source("spectroflo_library.R", local = TRUE, encoding = "UTF-8")
 source("unmix_engine.R", local = TRUE, encoding = "UTF-8")
 source("gate_engine.R", local = TRUE, encoding = "UTF-8")
@@ -21,22 +23,26 @@ choose_folder <- function() {
 
 # Remembered between sessions: last SpectroFlo library folder.
 PREFS <- file.path(Sys.getenv("DLS_TEMPLATES", "templates"), "..", "prefs.rds")
-read_prefs <- function() if (file.exists(PREFS)) tryCatch(readRDS(PREFS), error = function(e) list()) else list()   # the user's own file
+read_prefs <- function() if (file.exists(PREFS)) tryCatch(read_rds_data(PREFS), error = function(e) list()) else list()   # the user's own file
 get_pref <- function(k, default = "") { p <- read_prefs(); if (is.null(p[[k]])) default else p[[k]] }
-set_pref <- function(k, v) { p <- read_prefs(); p[[k]] <- v; try(saveRDS(p, PREFS), silent = TRUE) }
+set_pref <- function(k, v) { p <- read_prefs(); p[[k]] <- v; try(atomic_write(PREFS, function(tmp) saveRDS(p, tmp)), silent = TRUE) }
 
 DROP_IDS <- c("exp", "ctrl", "xml_dir", "out", "g_dir", "cmp_sf", "cmp_as")   # text inputs a dropped folder may fill in
 pick_id <- function(dye) paste0("xp_", gsub("[^A-Za-z0-9]", "_", dye))
 # cells gates for autofluorescence saved by the last run into an output folder (unmix_engine.R writes af_gates.rds)
-saved_af_gates <- function(out) { f <- file.path(out, "_AutoSpectral_QC", "af_gates.rds")
-  if (nzchar(out) && file.exists(f)) tryCatch(read_rds_data(f), error = function(e) list()) else list() }
+saved_af_gates <- function(out) tryCatch({
+  if (!nzchar(out) || !dir.exists(out)) return(list())
+  check_unmix_complete(out)
+  f <- output_path(out, "_AutoSpectral_QC/af_gates.rds")
+  if (file.exists(f)) read_rds_data(f) else list()
+}, error = function(e) list())
 
 # Where a run is, from the lines run_unmix() has written to run_log.txt so far.
 run_stage <- function(lines, alive, exit_status = NA) {
   has <- function(p) any(grepl(p, lines))
   last <- function(p) { k <- grep(p, lines); if (length(k)) lines[max(k)] else NA_character_ }
   run <- "progress-bar-striped active"
-  if (has("^== Done")) return(list(pct = 100, cls = "progress-bar-success",
+  if (!alive && identical(as.integer(exit_status), 0L) && has("^== Done")) return(list(pct = 100, cls = "progress-bar-success",
                                    text = paste0(sub("^== ", "", last("^== Done")), ". Next: 2. Gate (the folder is filled in there).")))
   if (has("^Error|Error in |Execution halted") || (!alive && (is.na(exit_status) || exit_status != 0)))
     return(list(pct = 100, cls = "progress-bar-danger", text = "Stopped with an error: see the log on the right."))
@@ -209,6 +215,11 @@ server <- function(input, output, session) {
                        cal = NULL, cmp = NULL, cal_picks = NULL, updating_picks = FALSE, check_log = character(),
                        run_started = NULL, af_gates = list())
   auto_dir <- reactiveValues(g = "", cmp = "")
+  scratch <- private_dir(tempdir(), "pear-session-")
+  session$onSessionEnded(function() {
+    if (!is.null(rv$job) && rv$job$is_alive()) rv$job$kill()
+    unlink(scratch, recursive = TRUE)
+  })
 
   observeEvent(input$pick_exp, updateTextInput(session, "exp", value = choose_folder()))
   observeEvent(input$pick_ctrl, updateTextInput(session, "ctrl", value = choose_folder()))
@@ -240,6 +251,7 @@ server <- function(input, output, session) {
     sc <- tryCatch(scan_experiment(input$exp), error = function(e) { showNotification(conditionMessage(e), type = "error"); NULL })
     req(sc)
     rv$scan <- sc
+    rv$ctrl_csv <- NULL
     rv$af_gates <- saved_af_gates(paste0(input$exp, "_AutoSpectral"))   # cells gates of the last run into the default output
     u <- sc[sc$role == "unstained", ]; o <- sc[sc$role == "sample", ]   # unstained = "unstain" in the name (not "US")
     lab <- function(d) setNames(d$path, sprintf("%s (%s ev)", d$rel, format(d$events, big.mark = ",")))
@@ -434,9 +446,10 @@ server <- function(input, output, session) {
       ggplot2::theme_minimal(11) + ggplot2::theme(axis.text.x = ggplot2::element_text(angle = 90, size = 7), legend.position = "top")
   })
 
+  observeEvent(input$ctrl, { rv$ctrl_csv <- NULL }, ignoreInit = TRUE)
   observeEvent(input$draft, {
-    req(dir.exists(input$ctrl), nzchar(input$out))
-    rv$ctrl_csv <- tryCatch(draft_control_file(input$ctrl, file.path(input$out, "_AutoSpectral_QC")),
+    req(dir.exists(input$ctrl))
+    rv$ctrl_csv <- tryCatch(draft_control_file(input$ctrl, private_dir(scratch, "controls-")),
                             error = function(e) { showNotification(conditionMessage(e), type = "error"); NULL })
   })
 
@@ -452,7 +465,7 @@ server <- function(input, output, session) {
   observeEvent(input$ctrl_table_cell_edit, {   # write edits straight back to the CSV AutoSpectral reads
     d <- read.csv(rv$ctrl_csv, check.names = FALSE)
     d <- DT::editData(d, input$ctrl_table_cell_edit, rownames = FALSE)
-    write.csv(d, rv$ctrl_csv, row.names = FALSE, na = "")
+    atomic_write(rv$ctrl_csv, function(tmp) write.csv(d, tmp, row.names = FALSE, na = ""))
   })
 
   observeEvent(input$run, {
@@ -469,12 +482,17 @@ server <- function(input, output, session) {
       if (is.null(rv$gain) && input$gain_mode != "none") return()
     }
     if (!is.null(rv$job) && rv$job$is_alive()) return(showNotification("Already running: see the progress bar under the Run button.", type = "warning"))
-    dir.create(input$out, recursive = TRUE, showWarnings = FALSE)
-    rv$log_file <- file.path(input$out, "run_log.txt"); rv$run_started <- Sys.time()
+    rv$run_dir <- tryCatch(reserve_unmix_dir(input$out), error = function(e) {
+      showNotification(conditionMessage(e), type = "error"); NULL
+    })
+    req(rv$run_dir)
+    rv$run_seen <- FALSE
+    rv$log_file <- tempfile("run-", tmpdir = scratch, fileext = ".txt")
+    rv$run_started <- Sys.time()
     showNotification("Unmixing started. Progress shows under the Run button; details in the log.", duration = 8)
     session$sendCustomMessage("scroll_to", "run_progress")
-    args <- list(exp_dir = input$exp, out_dir = input$out, mode = input$mode, unstained = input$unst,
-                 panel = input$panel, controls_dir = input$ctrl, control_csv = rv$ctrl_csv, method = input$method,
+    args <- list(exp_dir = input$exp, out_dir = rv$run_dir, mode = input$mode, unstained = input$unst,
+                 panel = input$panel, controls_dir = input$ctrl, control_csv = if (input$mode == "controls") rv$ctrl_csv, method = input$method,
                  library_override = if (input$mode == "controls") input$lib_over,
                  af_gates = rv$af_gates[intersect(names(rv$af_gates), input$unst)])   # unstained files without one: automatic cut
     if (input$mode == "spectroflo_xml") {
@@ -483,7 +501,10 @@ server <- function(input, output, session) {
       args <- c(args, list(xml_dir = input$xml_dir, xml_picks = picks_run, gain = if (input$gain_mode == "none") NULL else rv$gain))
     }
     rv$job <- callr::r_bg(function(engine, args) {
-                            source(file.path(dirname(engine), "spectroflo_library.R"), encoding = "UTF-8"); source(engine, encoding = "UTF-8"); do.call(run_unmix, args) },
+                            source(file.path(dirname(engine), "storage.R"), encoding = "UTF-8")
+                            source(file.path(dirname(engine), "spectroflo_library.R"), encoding = "UTF-8")
+                            source(engine, encoding = "UTF-8")
+                            do.call(run_unmix, args) },
                           list(engine = ENGINE, args = args), stdout = rv$log_file, stderr = "2>&1",
                           env = c(callr::rcmd_safe_env(), DLS_GAIN_PROFILES = gain_profile_dir()))
   })
@@ -512,7 +533,8 @@ server <- function(input, output, session) {
   # Gate and Compare follow tab 1: once a run has finished (or the output folder already holds one), fill in the unmixed
   # folder there, unless a different folder has been typed in by hand. The last one is remembered for next time.
   prefill_unmixed <- function(out) isolate({
-    if (!length(out) || !nzchar(out) || !file.exists(file.path(out, "_AutoSpectral_QC/fcs_control_file.csv"))) return(invisible())
+    if (!length(out) || !nzchar(out) || !dir.exists(out) || file.exists(file.path(out, UNMIX_INCOMPLETE))) return(invisible())
+    if (!any(file.exists(file.path(out, "_AutoSpectral_QC", c("fcs_control_file.csv", "files_processed.csv"))))) return(invisible())
     gd <- input$g_dir %||% ""; ca <- input$cmp_as %||% ""
     if (!nzchar(gd) || identical(gd, auto_dir$g)) { updateTextInput(session, "g_dir", value = out); auto_dir$g <- out }
     if (!nzchar(ca) || identical(ca, auto_dir$cmp)) { updateTextInput(session, "cmp_as", value = out); auto_dir$cmp <- out }
@@ -521,7 +543,17 @@ server <- function(input, output, session) {
   observe({                                                    # a run just finished
     if (is.null(rv$job)) return()
     if (rv$job$is_alive()) { invalidateLater(2000); return() }
-    if (identical(isolate(rv$job$get_exit_status()), 0L)) { prefill_unmixed(isolate(input$out)); rv$spread_v <- isolate(rv$spread_v %||% 0) + 1 }
+    if (isTRUE(isolate(rv$run_seen))) return()
+    rv$run_seen <- TRUE
+    out <- isolate(rv$run_dir)
+    tryCatch(atomic_write(output_path(out, "run_log.txt"), function(tmp) {
+      if (!file.copy(isolate(rv$log_file), tmp)) stop("Could not copy the Unmix log.")
+    }), error = function(e) showNotification(conditionMessage(e), type = "warning"))
+    if (identical(isolate(rv$job$get_exit_status()), 0L)) {
+      updateTextInput(session, "out", value = out)
+      prefill_unmixed(out)
+      rv$spread_v <- isolate(rv$spread_v %||% 0) + 1
+    }
   })
   # spread check: the output folder's spectra (after a run, or a folder that already holds one)
   spread <- reactive({ rv$spread_v; o <- input$out; req(length(o) == 1, nzchar(o), dir.exists(o)); tryCatch(spread_qc(o), error = function(e) NULL) })

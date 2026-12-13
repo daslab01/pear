@@ -67,7 +67,9 @@ experiment_root <- function(dir) {
 
 scan_experiment <- function(dir) {
   if (dir.exists(file.path(dir, "Raw"))) dir <- file.path(dir, "Raw")   # never pick up SpectroFlo's Unmixed/ export
-  rel <- list.files(dir, "\\.fcs$", recursive = TRUE, ignore.case = TRUE)
+  if (is_link(dir)) stop("Choose the original experiment folder.")
+  files <- experiment_fcs(dir)
+  rel <- substring(files, nchar(sub("/+$", "", dir)) + 2L)
   if (!length(rel)) stop("No .fcs files under ", dir)
   base <- basename(rel)
   # ponytail: name heuristics; Aurora exports reference controls to "Raw/Reference Group/"
@@ -94,15 +96,26 @@ earlier_recording <- function(rel) {
   out & has
 }
 
-# Step 1 of controls mode: AutoSpectral drafts the control table; user reviews it.
+# Control edits belong to this session until a run copies them into its own QC directory.
 draft_control_file <- function(controls_dir, out_dir) {
-  dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+  if (!dir.exists(out_dir) && !dir.create(out_dir, mode = "0700")) stop("Cannot create control table folder.")
+  if (is_link(out_dir) || length(list.files(out_dir, all.files = TRUE, no.. = TRUE))) stop("A fresh control table folder is required.")
   asp <- get.autospectral.param("aurora", figures = FALSE)
-  # a fresh guess each click: AutoSpectral writes fcs_control_file_1.csv etc. beside an existing one, which would
-  # otherwise leave the old table showing
-  unlink(list.files(out_dir, "^fcs_control_file(_[0-9]+)?\\.csv$", full.names = TRUE))
   create.control.file(controls_dir, asp, output.dir = out_dir)
-  file.path(out_dir, "fcs_control_file.csv")
+  output_path(out_dir, "fcs_control_file.csv")
+}
+
+reserve_unmix_dir <- function(path) {
+  path <- sub("/+$", "", path.expand(path))
+  parent <- dirname(path)
+  if (!dir.exists(parent) || !nzchar(path) || basename(path) %in% c(".", "..")) stop("Choose an output folder in an existing parent folder.")
+  parent <- normalizePath(parent, mustWork = TRUE)
+  name <- basename(path)
+  chosen <- file.path(parent, name)
+  if (is_link(chosen)) stop("Linked output folders are not allowed.")
+  if (!file.exists(chosen) && dir.create(chosen, mode = "0700", showWarnings = FALSE))
+    return(chosen)
+  private_dir(parent, paste0(name, "-run-"))
 }
 
 # AF learning reads the whole file; three 2-3M-event unstained files (EX459) exhaust R's 15 GB. Files above
@@ -179,14 +192,31 @@ run_unmix <- function(exp_dir, out_dir, mode = c("library", "controls", "spectro
                       panel = NULL, controls_dir = NULL, control_csv = NULL, library_override = NULL,
                       xml_dir = NULL, xml_picks = NULL, gain = NULL, method = c("AutoSpectral", "OLS"), af_gates = NULL) {
   mode <- match.arg(mode); method <- match.arg(method)
-  qc <- file.path(out_dir, "_AutoSpectral_QC")
-  dir.create(qc, recursive = TRUE, showWarnings = FALSE)
+  exp_dir <- normalizePath(exp_dir, mustWork = TRUE)
+  if (length(af_gates)) names(af_gates) <- normalizePath(names(af_gates), mustWork = FALSE)
+  unstained <- normalizePath(unstained, mustWork = TRUE)
+  sc <- scan_experiment(exp_dir)
+  if (!all(unstained %in% normalizePath(sc$path))) stop("An unstained file is outside the selected experiment.")
+  if (!is.null(controls_dir) && nzchar(controls_dir)) controls_dir <- normalizePath(controls_dir, mustWork = TRUE)
+  if (!is.null(control_csv)) control_csv <- normalizePath(control_csv, mustWork = TRUE)
+  if (!is.null(xml_dir)) xml_dir <- normalizePath(xml_dir, mustWork = TRUE)
+  if (!dir.exists(out_dir) && !is_link(out_dir)) dir.create(out_dir, mode = "0700")
+  if (is_link(out_dir) || !dir.exists(out_dir) || length(list.files(out_dir, all.files = TRUE, no.. = TRUE)))
+    stop("Unmixing requires a fresh output folder.")
+  out_dir <- normalizePath(out_dir, mustWork = TRUE)
+  pending <- output_path(out_dir, UNMIX_INCOMPLETE)
+  if (!file.create(pending)) stop("Cannot mark unmixing as in progress.")
+  qc <- output_path(out_dir, "_AutoSpectral_QC", directory = TRUE)
   old <- setwd(qc); on.exit(setwd(old))   # AutoSpectral writes figures to relative dirs
   asp <- get.autospectral.param("aurora", figures = TRUE)
 
   message("== Spectra (", mode, ")")
   spectra <- switch(mode,
-    controls = get.spectra.automated(controls_dir, control_csv, asp),
+    controls = {
+      if (!file.copy(control_csv, "fcs_control_file.csv")) stop("Could not copy the reviewed control table.")
+      control_csv <- normalizePath("fcs_control_file.csv")
+      get.spectra.automated(controls_dir, control_csv, asp)
+    },
     library = {
       lib <- library_spectra()
       miss <- setdiff(panel, rownames(lib))
@@ -204,8 +234,8 @@ run_unmix <- function(exp_dir, out_dir, mode = c("library", "controls", "spectro
       if (is.null(g)) message("No gain profile: XML spectra used at the gains they were stored with.")
       sp <- xml_spectra(xlib, xml_picks, g)
       m <- xlib$meta[unname(xml_picks[!is.na(xml_picks)]), ]
-      write.csv(data.frame(fluorophore = rownames(sp), marker = m$marker, xml_control = m$id, type = m$type,
-                           recorded = m$recorded, file = m$file), "spectra_source.csv", row.names = FALSE)
+      write_report(data.frame(fluorophore = rownames(sp), marker = m$marker, xml_control = m$id, type = m$type,
+                              recorded = m$recorded, file = m$file), "spectra_source_report.csv")
       # marker names for the Gate tab (gate_engine reads fluorophore + marker from this file)
       write.csv(data.frame(fluorophore = rownames(sp), marker = m$marker), "fcs_control_file.csv", row.names = FALSE)
       if (!is.null(g)) write.csv(data.frame(detector = names(g), factor = unname(g)), "gain_profile_used.csv", row.names = FALSE)
@@ -234,8 +264,8 @@ run_unmix <- function(exp_dir, out_dir, mode = c("library", "controls", "spectro
   message("== Autofluorescence from ", length(unstained), " unstained file(s)")
   saveRDS(if (length(af_gates)) af_gates else list(), "af_gates.rds")   # cells gates drawn in tab 1: kept with the run, offered again next time
   if (length(af_gates)) {
-    write.csv(do.call(rbind, lapply(names(af_gates), function(f) data.frame(file = basename(f), corner = seq_along(af_gates[[f]]$x),
-      log10_FSC_A = af_gates[[f]]$x, log10_SSC_A = af_gates[[f]]$y))), "af_gates.csv", row.names = FALSE)
+    write_report(do.call(rbind, lapply(names(af_gates), function(f) data.frame(file = basename(f), corner = seq_along(af_gates[[f]]$x),
+      log10_FSC_A = af_gates[[f]]$x, log10_SSC_A = af_gates[[f]]$y))), "af_gates.csv")
   }
   if (method == "AutoSpectral") {
     af <- do.call(rbind, lapply(seq_along(unstained), function(i) { f <- unstained[i]
@@ -248,7 +278,6 @@ run_unmix <- function(exp_dir, out_dir, mode = c("library", "controls", "spectro
   }
   write.csv(af, "af_spectra_used.csv")
 
-  sc <- scan_experiment(exp_dir)
   todo <- sc[sc$role %in% c("sample", "unstained"), ]
   skip <- sc$rel[sc$role == "earlier recording (skipped)"]
   if (length(skip)) message("Skipped ", length(skip), " earlier recording(s) of wells recorded again later (only the last is used): ",
@@ -264,38 +293,47 @@ run_unmix <- function(exp_dir, out_dir, mode = c("library", "controls", "spectro
   message("== Unmixing ", nrow(todo), " files (", method, ")")
   ok <- logical(nrow(todo))
   for (i in seq_len(nrow(todo))) {
-    dest <- file.path(out_dir, dirname(todo$rel[i]))
-    dir.create(dest, recursive = TRUE, showWarnings = FALSE)
+    rel_dir <- dirname(todo$rel[i])
+    dest <- if (rel_dir == ".") out_dir else output_path(out_dir, rel_dir, directory = TRUE)
     message(sprintf("[%d/%d] %s (%d events)", i, nrow(todo), todo$rel[i], todo$events[i]))
+    stage <- private_dir(qc, ".pear-tube-")
     ok[i] <- tryCatch({
-      t0 <- Sys.time() - 2   # 2 s slack for coarse file timestamps on external drives
       if (method == "AutoSpectral")
         unmix.fcs(todo$path[i], spectra, asp, flow.control = fc, method = "AutoSpectral",
-                  af.spectra = af, output.dir = dest, parallel = FALSE, verbose = FALSE)
+                  af.spectra = af, output.dir = stage, parallel = FALSE, verbose = FALSE)
       else
         unmix.fcs(todo$path[i], spectra, asp, flow.control = fc, method = "OLS",
-                  output.dir = dest, parallel = FALSE, verbose = FALSE)
-      new <- list.files(dest, "[.]fcs$", ignore.case = TRUE, full.names = TRUE)
-      for (f in new[file.mtime(new) >= t0]) strip_spillover(f)
+                  output.dir = stage, parallel = FALSE, verbose = FALSE)
+      result <- list.files(stage, "[.]fcs$", ignore.case = TRUE, full.names = TRUE)
+      if (length(result) != 1L) stop("Expected exactly one FCS output.")
+      strip_spillover(result)
+      target <- output_path(dest, basename(result))
+      if (file.exists(target) || !file.rename(result, target)) stop("Could not publish unmixed FCS file.")
       TRUE
-    }, error = function(e) { message("   FAILED: ", conditionMessage(e)); FALSE })
+    }, error = function(e) { message("   FAILED: ", conditionMessage(e)); FALSE },
+    finally = unlink(stage, recursive = TRUE))
   }
-  write.csv(cbind(todo[c("rel", "role", "events")], unmixed = ok), "files_processed.csv", row.names = FALSE)
+  write_report(cbind(todo[c("rel", "role", "events")], unmixed = ok), "files_processed.csv")
   writeLines(c(paste("mode:", mode), paste("method:", method), paste("experiment:", exp_dir),
                paste("unstained:", paste(basename(unstained), collapse = "; ")),
                paste("autofluorescence cells:", paste(sprintf("%s %s", basename(unstained),
                      ifelse(unstained %in% names(af_gates), "(your gate, af_gates.csv)", "(automatic cut)")), collapse = "; ")),
                paste("AutoSpectral:", as.character(utils::packageVersion("AutoSpectral"))),
                paste("finished:", format(Sys.time(), "%Y-%m-%d %H:%M"))), "run_settings.txt")
+  if (!length(ok) || !all(ok) || !any(todo$role == "sample"))
+    stop("Unmixing incomplete: ", sum(ok), "/", length(ok), " files written to ", out_dir, ". See files_processed.csv.")
+  if (unlink(pending) != 0L || file.exists(pending)) stop("Could not mark unmixing as complete.")
   message("== Done: ", sum(ok), "/", length(ok), " files written to ", out_dir)
   invisible(ok)
 }
 
 if (sys.nframe() == 0L) {   # CLI: generic-spectra mode, panel from .Expt (or Unmixed/), largest unstained for AF
+  script <- sub("^--file=", "", grep("^--file=", commandArgs(FALSE), value = TRUE)[1])
+  source(file.path(dirname(script), "storage.R"), encoding = "UTF-8")
   a <- commandArgs(TRUE)
   if (!length(a)) stop("usage: Rscript unmix_engine.R <experiment_dir> [output_dir]")
   exp_dir <- normalizePath(a[1])
-  out <- if (length(a) > 1) a[2] else paste0(exp_dir, "_AutoSpectral")
+  out <- reserve_unmix_dir(if (length(a) > 1) a[2] else paste0(exp_dir, "_AutoSpectral"))
   sc <- scan_experiment(exp_dir)
   u <- sc[sc$role == "unstained", ]
   panel <- intersect(experiment_panel(exp_dir), rownames(library_spectra()))

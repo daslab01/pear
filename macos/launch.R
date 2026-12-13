@@ -20,7 +20,7 @@ g <- list.files(file.path(app_dir, "gain_profiles"), full.names = TRUE)
 invisible(file.copy(g, file.path(home, "gain_profiles"), overwrite = FALSE))
 
 have <- function(p) requireNamespace(p, quietly = TRUE)
-cran <- c("shiny", "DT", "plotly", "callr", "xml2", "KernSmooth", "remotes", "BiocManager")
+cran <- c("shiny", "DT", "plotly", "callr", "xml2", "KernSmooth", "filelock", "remotes", "BiocManager")
 miss <- cran[!vapply(cran, have, TRUE)]
 if (length(miss)) { message("Installing from CRAN: ", paste(miss, collapse = ", ")); install.packages(miss, lib = lib) }
 if (!have("flowCore")) { message("Installing flowCore (Bioconductor)"); BiocManager::install("flowCore", lib = lib, update = FALSE, ask = FALSE) }

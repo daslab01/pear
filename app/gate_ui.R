@@ -206,6 +206,8 @@ gate_ui <- function() sidebarLayout(
     drop_box("g_dir", "Folder to gate", "g_pick",
              "The output of 1. Unmix (filled in after a run), or FCS files unmixed on the cytometer (e.g. a SpectroFlo export), or a study folder."),
     actionButton("g_load", "Load / resume", class = "btn-primary"),
+    actionButton("g_resume", "Reopen last workspace"),
+    actionButton("g_savecopy", "Save workspace copy…"),
     actionButton("g_newstudy", "New study…", title = "A study gates several unmixed experiments (batches) together. Pick or make an empty folder for it, then + Add batch… for each experiment"),
     helpText(sprintf("Saved automatically to %s in this folder: copy the folder (a study: with its batch folders) to share or archive.", WS_FILE)),
     textOutput("g_status"), uiOutput("g_batches"), hr(),
@@ -269,9 +271,20 @@ gate_server <- function(input, output, session) {
     v <- f(); memo_env[[name]] <- list(key = key, val = v); v }
   dot <- reactive(as.numeric(input$g_dot %||% "1"))   # dot size, screen pixels
   pmeta <- new.env()    # plotly source -> which shape is which gate, plotted ranges
-  save_st <- function() { f <- file.path(g$dir, "_gating/state.rds"); st <- g$st; st$saved <- as.numeric(Sys.time())   # which copy is newer (load_state)
-    saveRDS(st, paste0(f, ".tmp")); file.rename(paste0(f, ".tmp"), f)   # whole file or none: a crash mid-save never leaves it half written
-    tryCatch(write_workspace(g$dir, st, g$study), error = function(e) showNotification(paste(WS_FILE, "not saved:", conditionMessage(e)), type = "warning")) }
+  save_st <- function(st = g$st) {
+    st$saved <- as.numeric(Sys.time())
+    revision <- tryCatch(with_output_lock(g$dir, ".pear-workspace.lock", function() {
+      if (!identical(g$revision, workspace_revision(g$dir)))
+        stop("This workspace changed in another window. Reopen it before editing.")
+      write_workspace(g$dir, st, g$study)
+      workspace_revision(g$dir)
+    }), error = function(e) {
+      showNotification(paste("Workspace save failed:", conditionMessage(e)), type = "error", duration = NULL)
+      req(FALSE)
+    })
+    g$revision <- revision
+    g$st <- st
+  }
   ldch <- function() { p <- g$st$panel; if ("Viability" %in% names(p)) p[["Viability"]] else NA_character_ }
   nxp <- function() g$st$panel[names(g$st$panel) != "Viability"]   # N x N markers: viability is corrected in the Live step
   axes <- function(step) if (step == "live") c(ldch(), g$st$live_y) else if (step == "beads") c("FSC-A", g$st$beads$y %||% "SSC-A") else GATE_AXES[[step]]
@@ -281,6 +294,21 @@ gate_server <- function(input, output, session) {
   cof_of <- function(v) if (v %in% SCATTER) NA else g$st$cof[[if (v %in% names(g$st$panel)) g$st$panel[[v]] else v]]   # marker or channel
 
   observeEvent(input$g_pick, updateTextInput(session, "g_dir", value = choose_folder()))
+  observeEvent(input$g_resume, {
+    d <- get_pref("last_workspace")
+    if (!nzchar(d) || !dir.exists(d)) return(showNotification("Choose a workspace folder to reopen.", type = "warning"))
+    updateTextInput(session, "g_dir", value = d)
+    load_dir(d)
+  })
+  observeEvent(input$g_savecopy, {
+    req(g$st, g$dir)
+    d <- choose_folder()
+    req(nzchar(d))
+    tryCatch({
+      write_workspace_copy(d, g$dir, g$st, g$study)
+      showNotification(paste("Workspace copy saved in", d), duration = 10)
+    }, error = function(e) showNotification(conditionMessage(e), type = "error", duration = NULL))
+  })
   output$g_status <- renderText(g$msg)
 
   # ---- study: New study… makes study.csv in a folder; + Add batch… appends an unmixed experiment folder and reloads ----
@@ -289,83 +317,103 @@ gate_server <- function(input, output, session) {
       return(showNotification("That is an experiment folder. Pick (or make, in the dialog) a separate folder for the study: it holds study.csv and _gating/; the data stay where they are.",
                               type = "error", duration = 15))
     new_study(d); updateTextInput(session, "g_dir", value = d)
-    g$dir <- d; g$study <- read_study(d); g$st <- NULL; g$s <- NULL; g$bsel <- NULL
-    if (nrow(g$study)) load_dir(d) else g$msg <- "New study. + Add batch… for each unmixed experiment folder (the first one's gates, if any, start the study)."
+    load_dir(d)
   })
   observeEvent(input$g_addbatch, add_batch_dir(choose_folder()))
   observeEvent(input$pear_drop, if (identical(input$pear_drop$id, "g_batchdrop")) add_batch_dir(drop_dir(input$pear_drop$path)))   # dropped on the batch list
-  add_batch_dir <- function(b) { d <- g$dir; req(d, is_study(d), length(b) == 1, nzchar(b))
-    if (!dir.exists(b)) return(showNotification("Folder not found.", type = "error"))
-    if (!nrow(list_samples(b))) return(showNotification("No unmixed FCS files in that folder.", type = "error"))
-    nm <- tryCatch(add_batch(d, b), error = function(e) { showNotification(conditionMessage(e), type = "error"); NULL }); req(nm)
-    showNotification(sprintf("Added batch %s.", nm)); load_dir(d)
+  add_batch_dir <- function(b) {
+    d <- g$dir
+    req(d, !is.null(g$study), length(b) == 1, nzchar(b))
+    tryCatch({
+      if (!dir.exists(b) || !nrow(list_samples(b))) stop("No unmixed FCS files in that folder.")
+      load_dir(d, study_override = study_with_batch(g$study, b))
+    }, error = function(e) showNotification(conditionMessage(e), type = "error", duration = NULL))
   }
 
   # ---- load: build the concatenated sample + suggested gates once, then resume from state.rds (or Pear workspace.json) ----
   observeEvent(input$g_load, load_dir(sub("/+$", "", path.expand(input$g_dir))))
-  load_dir <- function(d) tryCatch({   # any error is reported, never ends the session (grey screen)
-    if (!dir.exists(d)) return(showNotification("Folder not found.", type = "error"))   # this app's output, SpectroFlo-unmixed FCS, or a study
-    if (restore_study(d)) showNotification(paste(STUDY_FILE, "was missing: made again from", WS_FILE), duration = 12)
-    study <- if (is_study(d)) read_study(d)
-    if (!is.null(study)) {
-      g$dir <- d; g$study <- study
-      if (!nrow(study)) { g$st <- NULL; g$s <- NULL; return(g$msg <- "Empty study: + Add batch… for each unmixed experiment folder.") }
-      miss <- !dir.exists(study$dir)
-      if (any(miss)) return(showNotification(paste0("Batch folder(s) not found: ", paste(sprintf("%s (%s)", study$batch[miss], study$stored[miss]), collapse = ", "),
-        ". Put them beside the study folder (or mount the drive), or correct the paths in ", file.path(d, STUDY_FILE), "."), type = "error", duration = NULL))
-      write_study(d, study)   # found by name after a move, or stored absolute: rewritten relative where possible
-      pn <- lapply(study$dir, read_panel); key <- function(p) paste(sort(paste(names(p), p)), collapse = "|")
-      bad <- study$batch[vapply(pn, key, "") != key(pn[[1]])]
-      if (length(bad)) return(showNotification(paste0("Batch(es) ", paste(bad, collapse = ", "), " have a different panel (marker names / fluorophores) from ",
-        study$batch[1], ". Rename the channels so they match, or keep them in a separate study."), type = "error", duration = NULL))
-      s <- study_samples(study)
-    } else { g$study <- NULL; s <- list_samples(d) }
-    qd <- if (!is.null(study)) study$dir[1] else d   # panel and spectra: the first batch's
-    if (!nrow(s) || all(s$unstained)) {   # say what was there, so a wrong folder is obvious
-      all_f <- list.files(d, "\\.fcs$", recursive = TRUE, ignore.case = TRUE)
-      return(showNotification(paste0("No unmixed stained FCS files found in ", d, ". ",
-        sprintf("%d FCS file(s) under it; %d usable, %d of them unstained", length(all_f), nrow(s), sum(s$unstained)),
-        if (length(all_f)) paste0(" (e.g. ", paste(head(all_f, 3), collapse = ", "), ")"),
-        ". Skipped: Beads / Water / Cell control files, and _AutoSpectral_QC / _gating / controls_used folders. ",
-        "Pick the output folder from 1. Unmix, or a folder of FCS files unmixed in SpectroFlo."), type = "error", duration = NULL))
+  load_dir <- function(d, study_override = NULL) tryCatch({
+    if (!dir.exists(d)) stop("Folder not found.")
+    revision <- workspace_revision(d)
+    ls <- load_state(d)
+    study <- if (!is.null(study_override)) resolve_study(study_override, d)
+      else if (isTRUE(ls$workspace_version == 2) && !is.null(ls$batches)) resolve_study(ls$batches, d)
+      else if (is_study(d)) read_study(d)
+      else if (!is.null(ls$batches)) resolve_study(ls$batches, d)
+    if (!is.null(study) && !nrow(study)) {
+      g$dir <- d; g$study <- study; g$st <- NULL; g$s <- NULL; g$M <- NULL; g$qcdir <- NULL; g$bsel <- NULL
+      g$loaded <- g$loaded + 1
+      return(g$msg <- "Empty study. Add batches to begin.")
     }
-    dir.create(file.path(d, "_gating"), showWarnings = FALSE); g$dir <- d; g$s <- s; g$qcdir <- qd
-    if (!isTRUE(g$bsel %in% study$batch)) g$bsel <- NULL
-    for (e in list(fcache, acache, bcache)) { rm(list = ls(e), envir = e); e$order <- character() }
-    rm(list = ls(memo_env), envir = memo_env)
-    mf <- file.path(d, "_gating/merged.rds")
-    n_us <- if (is.null(study)) 20000 else max(2000, 20000 %/% nrow(study))   # unstained events kept per file (stored in state.rds)
+    if (!is.null(study)) {
+      miss <- !dir.exists(study$dir)
+      if (any(miss)) stop("Batch folder(s) not found: ", paste(sprintf("%s (%s)", study$batch[miss], study$stored[miss]), collapse = ", "))
+      pn <- lapply(study$dir, read_panel)
+      key <- function(p) paste(sort(paste(names(p), p)), collapse = "|")
+      bad <- study$batch[vapply(pn, key, "") != key(pn[[1]])]
+      if (length(bad)) stop("Batch(es) ", paste(bad, collapse = ", "), " have a different panel from ", study$batch[1], ".")
+    }
+    samples <- if (is.null(study)) list_samples(d) else study_samples(study)
+    if (is.null(samples) || !nrow(samples) || all(samples$unstained)) stop("No unmixed stained FCS files found in ", d, ".")
+    qd <- if (is.null(study)) d else study$dir[1]
+    panel <- read_panel(qd)
+    n_us <- if (is.null(study)) 20000 else max(2000, 20000 %/% nrow(study))
+    f1 <- if (!is.null(study) && is.null(ls$st)) load_state(study$dir[1])$st
+    st0 <- if (!is.null(ls$st)) migrate_state(ls$st) else if (!is.null(f1)) prefix_rels(migrate_state(f1), study$batch[1])
+
+    # Keep the currently open analysis intact until the new one is validated and saved.
     withProgress(message = "Loading", value = 0, {
-      ls <- load_state(d); if (!is.null(ls$note)) showNotification(ls$note, duration = 15)
-      f1 <- if (!is.null(study) && is.null(ls$st)) load_state(study$dir[1])$st
-      st0 <- if (!is.null(ls$st)) migrate_state(ls$st)
-             else if (!is.null(f1)) { showNotification(sprintf("Study started from the gates of %s (batch %s).", study$dir[1], study$batch[1]), duration = 12)
-                                      prefix_rels(migrate_state(f1), study$batch[1]) }
-      ms <- merge_set(g$s); if (!nrow(ms)) ms <- stained()   # every stained tube is an FMO: concatenate those
-      M <- if (file.exists(mf)) load_merged(mf)
-      if (!identical(attr(M, "files"), ms$rel) || !identical(attr(M, "cap"), MERGE_CAP) || !identical(attr(M, "stamp"), file_stamp(ms$path))) {   # new or re-unmixed files, or an older version
-        M <- merge_sample(ms, cols = unique(c(SCATTER, unname(read_panel(qd)), unname(st0$panel))),
+      ms <- merge_set(samples)
+      if (!nrow(ms)) ms <- samples[!samples$unstained, ]
+      mf <- output_path(d, "_gating/merged.rds")
+      M <- if (file.exists(mf)) tryCatch(load_merged(mf), error = function(e) NULL)
+      rebuild <- !identical(attr(M, "files"), ms$rel) || !identical(attr(M, "cap"), MERGE_CAP) ||
+        !identical(attr(M, "stamp"), file_stamp(ms$path))
+      if (rebuild) {
+        M <- merge_sample(ms, cols = unique(c(SCATTER, unname(panel), unname(st0$panel))),
                           progress = function(i, n, f) setProgress(.05 + .45 * i / n, detail = sprintf("concatenating file %d of %d: %s", i, n, basename(f))),
-                          cached = if (!is.null(study)) function(i) sub_of(ms$rel[i]))   # study: from the files' cached 50k subsamples
-        save_merged(M, mf)
+                          cached = if (!is.null(study)) function(i) file_sub(d, ms$rel[i], path = ms$path[i]))
       }
-      g$M <- M
-      if (!is.null(st0)) { st <- st0; st$panel <- label_viability(st$panel)
-        up <- g$s$path[g$s$unstained]; ur <- st$unstained_raw[intersect(names(st$unstained_raw), up)]   # read only new unstained files (batch added)
-        new <- g$s[g$s$path %in% setdiff(up, names(ur)), ]; st$unstained_raw <- c(ur, if (nrow(new)) unstained_raw(new, n_us)) } else {
+      if (!is.null(st0)) {
+        st <- st0
+        st$panel <- label_viability(st$panel)
+        if (!length(st$panel) || !all(st$panel %in% colnames(M))) stop("Saved workspace channels do not match these FCS files.")
+        up <- samples$path[samples$unstained]
+        ur <- st$unstained_raw[intersect(names(st$unstained_raw), up)]
+        new <- samples[samples$path %in% setdiff(up, names(ur)), ]
+        st$unstained_raw <- c(ur, if (nrow(new)) unstained_raw(new, n_us))
+      } else {
         setProgress(.6, detail = "unstained reference + suggestions")
-        panel <- read_panel(qd); ur <- unstained_raw(g$s, n_us)
+        ur <- unstained_raw(samples, n_us)
         cs <- if (length(ur)) suggest_cofactor(do.call(rbind, ur), panel) else setNames(rep(3000, length(panel)), panel)
         st <- list(panel = panel, cof = as.list(cs), cof_sugg = cs, cof_done = character(), unstained_raw = ur, overrides = list())
       }
       if (is.null(st$live_y)) st$live_y <- if ("CD3" %in% names(st$panel)) st$panel[["CD3"]] else "SSC-A"
       if (is.null(st$tree)) { st$tree <- empty_tree(); st$geom <- list(); st$geom_override <- list() }
       if (is.null(st$comp)) st$comp <- empty_comp(unname(st$panel))
-      if (is.null(st$gates)) st$gates <- auto_gates(apply_comp(g$M, comp_of(st)), st)
+      if (is.null(st$gates)) st$gates <- auto_gates(apply_comp(M, comp_of(st)), st)
       st <- strat_init(st)
-      st$figs <- lapply(st$figs, fig_unhide); for (n in names(st$strats)) st$strats[[n]]$figs <- lapply(st$strats[[n]]$figs, fig_unhide)
-      g$st <- st; save_st()
+      st$figs <- lapply(st$figs, fig_unhide)
+      for (n in names(st$strats)) st$strats[[n]]$figs <- lapply(st$strats[[n]]$figs, fig_unhide)
+      if (rebuild) {
+        output_path(d, "_gating", directory = TRUE)
+        save_merged(M, mf)
+      }
+      if (is.null(ls$st) || !is.null(study_override)) revision <- with_output_lock(d, ".pear-workspace.lock", function() {
+        if (!identical(revision, workspace_revision(d))) stop("Workspace changed while it was loading. Open it again.")
+        write_workspace(d, st, study)
+        workspace_revision(d)
+      })
+      if (!identical(revision, workspace_revision(d))) stop("Workspace changed while it was loading. Open it again.")
+      if (!is.null(study)) tryCatch(write_study(d, study), error = function(e)
+        showNotification(paste("Could not update the study index:", conditionMessage(e)), type = "warning"))
     })
+    g$dir <- d; g$study <- study; g$s <- samples; g$qcdir <- qd; g$M <- M; g$st <- st; g$revision <- revision
+    set_pref("last_workspace", d)
+    if (!isTRUE(g$bsel %in% study$batch)) g$bsel <- NULL
+    for (e in list(fcache, acache, bcache, deep_cache)) { rm(list = ls(e, all.names = TRUE), envir = e); e$order <- character() }
+    for (e in list(memo_env, img_cache, pmeta)) rm(list = ls(e, all.names = TRUE), envir = e)
+    if (!is.null(ls$note)) showNotification(ls$note, duration = 15)
     updateSelectInput(session, "g_file", choices = file_choices()); updateSelectInput(session, "g_ovl", choices = ovl_choices(), selected = "")
     mc <- marker_ch(); updateSelectInput(session, "g_livey", choices = mc[!(mc %in% ldch())], selected = g$st$live_y)
     g$open <- "Live"; g$hsel <- NULL; g$tsample <- MERGED; g$loaded <- g$loaded + 1
@@ -375,7 +423,8 @@ gate_server <- function(input, output, session) {
                      if (!is.null(tot) && tot > MERGE_CAP) sprintf(" (%s in total, down-sampled to %s)", format(tot, big.mark = ","), format(MERGE_CAP, big.mark = ",", scientific = FALSE)) else " (all of their events)",
                      paste(names(g$st$panel), collapse = ", "))
   }, error = function(e) {
-    g$msg <- paste("Loading failed:", conditionMessage(e))
+    g$msg <- paste("Loading failed:", conditionMessage(e),
+                   if (!is.null(g$st)) paste("Still open:", basename(g$dir)))
     showNotification(paste("Couldn't load this folder:", conditionMessage(e)), type = "error", duration = 20)
   })
   batch_group <- function() if (length(g$study)) list(Batches = setNames(as.list(brels()), paste("Batch", g$study$batch)))   # dropdown entries
@@ -420,7 +469,7 @@ gate_server <- function(input, output, session) {
       updateSelectInput(session, "g_ldcof", choices = sort(unique(c(COFACTORS, v))), selected = v) })
   observeEvent(input$g_ldcof, { req(g$st, !is.na(ldch())); v <- as.numeric(input$g_ldcof)
     if (is.finite(v) && !isTRUE(all.equal(g$st$cof[[ldch()]], v))) mod_st(function(st) recof(st, ldch(), v)) }, ignoreInit = TRUE)
-  observeEvent(input$g_livey, { req(g$st, nzchar(input$g_livey)); if (!identical(g$st$live_y, input$g_livey)) { st <- g$st; st$live_y <- input$g_livey; g$st <- st; save_st() } })
+  observeEvent(input$g_livey, { req(g$st, nzchar(input$g_livey)); if (!identical(g$st$live_y, input$g_livey)) { st <- g$st; st$live_y <- input$g_livey; save_st(st) } })
 
   output$g_main <- renderUI({   # rebuilt only on load / step change, never on gate edits (would reset inputs mid-drag)
     g$loaded; st <- isolate(g$st); req(st)
@@ -573,7 +622,7 @@ gate_server <- function(input, output, session) {
     })
     observeEvent(input[[paste0("g_cfc", i)]], {
       ch <- g$st$panel[[input$g_marker]]; st <- g$st; st$cof[[ch]] <- COFACTORS[i]; st$cof_done <- union(st$cof_done, input$g_marker)
-      g$st <- st; save_st(); step_marker(1)
+      save_st(st); step_marker(1)
     })
   })
   step_marker <- function(k) { m <- names(g$st$panel); j <- match(input$g_marker, m) + k; if (j >= 1 && j <= length(m)) updateSelectInput(session, "g_marker", selected = m[j]) }
@@ -724,7 +773,7 @@ gate_server <- function(input, output, session) {
       a <- axes(step_r()); if (anyNA(a)) return(showNotification("No viability dye in this panel.", type = "warning"))
       gate <- c(p, list(xvar = a[1], yvar = a[2])); st <- g$st; rel <- rel_r()
       if (is.null(rel)) st$gates[[step_r()]] <- gate else { k <- own_slot(rel, "gates"); st[[k[1]]][[k[2]]][[step_r()]] <- gate }
-      g$st <- st; save_st(); poly(list(x = numeric(), y = numeric())); showNotification("Gate saved.")
+      save_st(st); poly(list(x = numeric(), y = numeric())); showNotification("Gate saved.")
     })
     observeEvent(input[[paste0(id, "unover")]], { rel <- rel_r(); req(rel, own_gate(g$st, rel, step_r()))
       k <- own_slot(rel, "gates"); mod_st(function(st) { st[[k[1]]][[k[2]]][[step_r()]] <- NULL; st }) })
@@ -800,7 +849,7 @@ gate_server <- function(input, output, session) {
     M <- memo(paste0("ovl_M", rel), c(key, list(st$tree, gm)), function() gate_tree(live, st$tree, gm, st))
     if (p != "Live" && !(p %in% colnames(M))) return(live[0, , drop = FALSE])
     live[pop_mask(p, M, nrow(live)), , drop = FALSE] }
-  mod_st <- function(f) { st <- g$st; st <- f(st); g$st <- st; save_st() }
+  mod_st <- function(f) save_st(f(g$st))
 
   # remembered axes per opened population; else the axes its first child gate was drawn on
   axes_for <- function(p) { t <- g$st$tree
@@ -1359,9 +1408,11 @@ gate_server <- function(input, output, session) {
   # ---- run ----
   output$g_runcomp <- renderUI({ req(g$st); s <- comp_status(g$st); if (!is.null(s) && !isFALSE(g$st$comp_on)) div(style = "margin:8px 0", s, " Report it in your methods (postcomp.csv).") })
   observeEvent(input$g_run, {
+    req(g$st, g$s, g$dir)
     if (!nrow(g$st$tree)) showNotification("No gating tree: scatter / live gates only.", type = "warning")
     withProgress(message = "Gating", value = 0, {
-      cn <- run_gating(g$dir, g$st, function(i, n, f) incProgress(1 / n, detail = f), strat_out(g$dir, g$st), s = g$s)
+      cn <- tryCatch(run_gating(g$dir, g$st, function(i, n, f) incProgress(1 / n, detail = f), strat_out(g$dir, g$st), s = g$s),
+                     error = function(e) { showNotification(conditionMessage(e), type = "error", duration = NULL); req(FALSE) })
       fw <- attr(cn, "freq"); fw$file <- basename(fw$file)
       output$g_counts <- renderTable(fw, digits = 2, na = "")
       wr <- attr(cn, "written"); output$g_written <- renderUI(div(style = "margin:8px 0", strong(sprintf("Written to %s:", dirname(wr[1]))),
@@ -1377,7 +1428,10 @@ gate_server <- function(input, output, session) {
   output$fig_strat <- renderUI({ req(g$st); strat_bar(g$st) })
   strat_switch <- function(f) { mod_st(f); g$open <- "Live"; g$hsel <- NULL; g$loaded <- g$loaded + 1 }   # loaded: rebuild the views
   strat_name <- function(nm) { nm <- trimws(nm %||% "")
-    if (!nzchar(nm) || nm %in% names(g$st$strats)) { showNotification("Give it a name not used by another strategy.", type = "error"); return(NULL) }
+    keys <- tolower(strategy_file_name(c(names(g$st$strats), "labels", "export", "sub")))
+    if (!nzchar(nm) || tolower(strategy_file_name(nm)) %in% keys) {
+      showNotification("Choose a name with a distinct output folder.", type = "error"); return(NULL)
+    }
     nm }
   observeEvent(input$strat_cmd, { req(g$st); cmd <- input$strat_cmd; ns <- names(g$st$strats)
     ok <- function(id, label) tagList(modalButton("Cancel"), actionButton(id, label, class = "btn-primary"))
