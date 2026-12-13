@@ -160,3 +160,15 @@ test_that("a named workspace copy has its own analysis and references the same F
   expect_identical(read_workspace(copy)$state$ref_pop, "CD4T")
   expect_false(identical(read_workspace(d)$state$ref_pop, "CD4T"))
 })
+
+test_that("a newer workspace format cannot be replaced with an older save", {
+  d <- tempfile("future-workspace-"); dir.create(d)
+  st <- truth_state()
+  write_workspace(d, st); write_workspace(d, st)
+  f <- file.path(d, WS_FILE)
+  future <- sub('"format_version": 2', '"format_version": 3', readLines(f), fixed = TRUE)
+  writeLines(future, f)
+  expect_error(load_state(d), class = "pear_workspace_version")
+  expect_error(write_workspace(d, st), class = "pear_workspace_version")
+  expect_identical(readLines(f), future)
+})

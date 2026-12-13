@@ -549,7 +549,9 @@ write_workspace <- function(dir, st, study = NULL) {
   if (nchar(txt, type = "bytes") > 64 * 1024^2) stop("Workspace exceeds the 64 MiB save limit.")
   f <- output_path(dir, WS_FILE)
   previous <- output_path(dir, "Pear workspace.previous.json")
-  if (file.exists(f) && !is.null(tryCatch(read_workspace(dir), error = function(e) NULL))) {
+  current <- if (file.exists(f)) tryCatch(read_workspace(dir), error = identity)
+  if (inherits(current, "pear_workspace_version")) stop(current)
+  if (!is.null(current) && !inherits(current, "error")) {
     atomic_write(previous, function(tmp) {
       if (!file.copy(f, tmp)) stop("Could not preserve the previous workspace.")
     })
@@ -563,7 +565,8 @@ read_workspace <- function(dir, name = WS_FILE) {   # -> list(state, study_batch
   txt <- readChar(f, bytes, useBytes = TRUE); Encoding(txt) <- "UTF-8"
   j <- jsonlite::parse_json(txt)
   if (!identical(j[["format"]], "Pear workspace") || !is.list(j[["state"]])) stop(WS_FILE, " is not a Pear workspace.")
-  if (!isTRUE(j[["format_version"]] %in% 1:2)) stop("Unsupported workspace format version.")
+  if (!isTRUE(j[["format_version"]] %in% 1:2))
+    stop(errorCondition("This workspace format requires a compatible version of Pear.", class = "pear_workspace_version"))
   w <- list(version = j[["format_version"]], state = ws_value(j[["state"]]), study_batches = ws_value(j[["study_batches"]]), saved = j[["saved"]], pear_version = j[["pear_version"]])
   if (!plain_data(w$state) || !is.list(w$state)) stop(WS_FILE, " does not hold a Pear analysis.")
   w
@@ -589,6 +592,7 @@ load_state <- function(dir) {
     if (file.exists(path)) tryCatch(read_workspace(dir, basename(path)), error = identity)
   }
   ws <- read_if_present(wf)
+  if (inherits(ws, "pear_workspace_version")) stop(ws)
   if (isTRUE(ws$version == 2)) return(list(st = ws$state, batches = ws$study_batches, workspace_version = 2L))
   if (is.null(ws) || inherits(ws, "error")) {
     backup <- read_if_present(previous)
