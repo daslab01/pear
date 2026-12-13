@@ -998,7 +998,10 @@ gate_server <- function(input, output, session) {
     xs <- ub(as.numeric(s$x0), as.numeric(s$x1), m$xr); ys <- ub(as.numeric(s$y0), as.numeric(s$y1), m$yr)
     list(shape = "rect", x0 = xs[1], x1 = xs[2], y0 = ys[1], y1 = ys[2]) }
   read_relayout <- function(src, geom) {
-    e <- suppressWarnings(plotly::event_data("plotly_relayout", source = src)); m <- pmeta[[src]]; req(e, m)
+    m <- pmeta[[src]]
+    req(m)
+    e <- plotly::event_data("plotly_relayout", source = src, priority = "event")
+    req(e)
     if (!is.null(e[["shapes"]])) { sh <- e[["shapes"]]; s <- if (is.data.frame(sh)) as.list(sh[nrow(sh), ]) else sh[[length(sh)]]; return(list(new = shape_geom(s, m))) }
     keys <- grep("^shapes\\[", names(e), value = TRUE); req(length(keys)); out <- list()
     for (k in unique(as.integer(sub("^shapes\\[(\\d+)\\].*", "\\1", keys)))) {
@@ -1068,7 +1071,8 @@ gate_server <- function(input, output, session) {
                 lim = if (length(lim)) lim, ptype = input$g_ptype %||% "pseudo", bovr = bovr_of(g$st, scope_rel()), ovl = ov) |>
       htmlwidgets::onRender(AXIS_CLICK_JS)
   })
-  observeEvent(suppressWarnings(plotly::event_data("plotly_relayout", source = "biv")), {
+  # Plotly registers relayout when the widget renders. Wait for an actual browser event.
+  observeEvent(input[["plotly_relayout-biv"]], {
     req(input$g_axy != HIST); v <- biv_view(); r <- read_relayout("biv", v$geom)
     if (!is.null(r$new)) return(ask_name(r$new))
     req(length(r$changed))
@@ -1310,7 +1314,7 @@ gate_server <- function(input, output, session) {
                 ovr = names(st$geom_override[[rel]]), title = sprintf("%s  (%s)", e$l[2], tree_label(rel)), size = c(560, 580),
                 lim = concat_lim(e$l[2], e$l[3], e$l[4]), bovr = bovr_of(st, rel))
   })
-  observeEvent(suppressWarnings(plotly::event_data("plotly_relayout", source = "mbiv")), {
+  observeEvent(input[["plotly_relayout-mbiv"]], {
     req(g$ed); rel <- g$ed$rel; r <- read_relayout("mbiv", geom_for(g$st, rel)); req(length(r$changed))
     mod_st(function(st) set_geom(st, rel, r$changed))
   })

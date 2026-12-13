@@ -176,7 +176,11 @@ merge_sample <- function(s, cap = MERGE_CAP, cols = NULL, progress = function(i,
   n <- vapply(s$path, fcs_events, 0); if (!is.null(cached)) n <- pmin(n, 5e4); k <- fair_share(n, cap)
   one <- function(i) { if (is.null(cached)) return(file_events(s$path[i], k[i], cols))
     x <- cached(i); if (!is.null(cols)) x <- x[, intersect(cols, colnames(x)), drop = FALSE]; x[sort(sample(nrow(x), min(k[i], nrow(x)))), , drop = FALSE] }
-  out <- lapply(seq_len(nrow(s)), function(i) { progress(i, nrow(s), s$rel[i]); cbind(one(i), .file = i) })
+  out <- lapply(seq_len(nrow(s)), function(i) {
+    progress(i, nrow(s), s$rel[i])
+    x <- one(i)
+    cbind(x, .file = rep.int(i, nrow(x)))
+  })
   structure(do.call(rbind, out), files = s$rel, cap = cap, total = sum(n), stamp = file_stamp(s$path))
 }
 file_stamp <- function(f) paste(normalizePath(f, mustWork = FALSE), file.size(f), as.numeric(file.mtime(f)))   # changes when a file is written again

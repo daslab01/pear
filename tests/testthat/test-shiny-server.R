@@ -103,3 +103,31 @@ test_that("gate_server: N x N warning and correction status; Run lists the files
     expect_false(grepl("layout", output$g_main$html, ignore.case = TRUE))
   })
 })
+
+
+test_that("gate_server waits for rendered Plotly widgets and saves relayout edits", {
+  sample <- "p/S.fcs"
+  d <- make_unmixed_dir(files = setNames(list(make_events(2000, seed = 1)$x), sample))
+  expect_no_warning(testServer(gate_server, {
+    session$setInputs(g_dir = d, g_load = 1)
+    st <- g$st; st$tree <- truth_tree(); st$geom <- truth_geom(); st$gates <- truth_gates()
+    g$st <- st
+    xa <- st$tree$x[1]; ya <- st$tree$y[1]
+    session$setInputs(g_axx = xa, g_axy = ya)
+    invisible(output$g_biv)
+    mid <- function(src) mean(pmeta[[src]]$xr)
+    edge <- mid("biv")
+    edit <- function(value) jsonlite::toJSON(setNames(list(value), "shapes[0].x0"), auto_unbox = TRUE, digits = NA)
+    session$setInputs(`plotly_relayout-biv` = edit(edge))
+    expect_equal(read_workspace(d)$state$geom$g1$x0, edge)
+
+    g$ed <- list(level = paste("tree", "Live", xa, ya, sep = "|"), rel = sample)
+    session$flushReact()
+    invisible(output$g_mbiv)
+    override <- edge + diff(pmeta[["mbiv"]]$xr) / 10
+    session$setInputs(`plotly_relayout-mbiv` = edit(override))
+    st <- read_workspace(d)$state
+    expect_equal(st$geom_override[[sample]]$g1$x0, override)
+    expect_equal(st$geom$g1$x0, edge)
+  }))
+})
