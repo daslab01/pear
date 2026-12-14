@@ -84,7 +84,8 @@ test_that("gate_server: the gating-strategy figure is made on the first Figures 
     save_st()
   })
   # an old state.rds with a Layout-step layout still loads (kept, not shown)
-  st <- readRDS(file.path(d, "_gating/state.rds")); st$layout <- data.frame(pop = "T", x = "CD3", y = "CD4", sample = "", stringsAsFactors = FALSE)
+  st <- read_workspace(d)$state; st$layout <- data.frame(pop = "T", x = "CD3", y = "CD4", sample = "", stringsAsFactors = FALSE)
+  unlink(c(file.path(d, WS_FILE), file.path(d, "Pear workspace.previous.json")))
   saveRDS(st, file.path(d, "_gating/state.rds"))
   testServer(gate_server, {
     session$setInputs(g_dir = d, g_load = 1)

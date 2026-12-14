@@ -9,7 +9,7 @@
   - *Generic Aurora spectra*: no controls needed, lowest quality
 - **Unstained files**: names must contain "Unstained" ("US" is not unstained). Include one per condition. **Gate the cells for autofluorescence…** to leave out debris
 - **Method**: *AutoSpectral* (autofluorescence per cell) or *OLS* (matches SpectroFlo)
-- **Run**: output folder mirrors `Raw/`; QC in `_AutoSpectral_QC/`. A well recorded twice uses the last recording
+- **Run** creates a fresh output folder that mirrors `Raw/`, with QC in `_AutoSpectral_QC/`. If that folder already exists, Pear creates a sibling run folder. Gate opens completed runs. If any file fails, check `run_log.txt` and rerun. A well recorded twice uses the last recording.
 - **Spread check** (after Run): complexity index, spread matrix and the pairs most at risk, predicted from the spectra
 
 ## 2. Gate
@@ -41,11 +41,12 @@
 - Gates: study › batch › file; a lower level overrides the one above
 - Run writes one set of tables with a `batch` column
 
-## Sharing and archiving
+## Save and reopen workspaces
 
-- Everything is saved automatically, after every click, to `Pear workspace.json` (readable text) in the folder
-- To share or archive: copy the whole folder (FCS files + `Pear workspace.json`; for a study, with its batch folders beside it)
-- To reopen: drag the folder into **2. Gate**
+- Pear autosaves gates, cofactors, corrections, strategies, and figures in `Pear workspace.json`. It keeps the previous valid save in `Pear workspace.previous.json`. Treat both as analysis files.
+- Use **Load / resume** on the workspace folder, or **Reopen last workspace**. Pear can read workspaces from older releases and legacy `_gating/state.rds` files.
+- Use **Save workspace copy…** and create a named folder for an independent analysis. The copy refers to the original FCS files and saves its own edits and exports. Keep the FCS files where both workspaces can find them.
+- For sharing or archiving, include the workspace folder and all referenced FCS folders. Keeping the workspace and its data in sibling folders under one project folder makes it easy to move them together. Exported results are in `_gating/`.
 
 ## More
 

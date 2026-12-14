@@ -1,6 +1,6 @@
 # Shiny server logic with shiny::testServer (no browser): the Gate tab (gate_server) and the AF cells gate (af_gate_server).
 
-test_that("gate_server: Load builds the concatenated sample, suggests gates and cofactors, saves state.rds", {
+test_that("gate_server: Load builds the concatenated sample, suggests gates and cofactors, saves the workspace", {
   e1 <- make_events(3000, seed = 1); e2 <- make_events(3000, seed = 2); u <- make_events(3000, seed = 3, pops = c(A = 0, B = 0, C = 1))
   d <- make_unmixed_dir(files = list("p/S1.fcs" = e1$x, "p/S2.fcs" = e2$x, "p/U Unstained.fcs" = u$x, "p/FMO CD4.fcs" = e1$x))
   testServer(gate_server, {
@@ -13,7 +13,7 @@ test_that("gate_server: Load builds the concatenated sample, suggests gates and 
     expect_true(all(unlist(g$st$cof) %in% COFACTORS))
     expect_identical(sort(names(g$st$gates)), c("debris", "live", "singlet"))
     expect_identical(g$st$live_y, "BUV395-A")                          # CD3 by default
-    expect_true(file.exists(file.path(d, "_gating/state.rds"))); expect_true(file.exists(file.path(d, "_gating/merged.rds")))
+    expect_true(file.exists(file.path(d, WS_FILE))); expect_true(file.exists(file.path(d, "_gating/merged.rds")))
     expect_match(output$g_status, "Concatenated sample")
     # gate every file with a tree set in the state, through the Run button
     st <- g$st; st$tree <- truth_tree(); st$geom <- truth_geom(); st$gates <- truth_gates(); g$st <- st
@@ -23,7 +23,7 @@ test_that("gate_server: Load builds the concatenated sample, suggests gates and 
     expect_identical(count_of(cn, "p/U Unstained.fcs", "live"), sum(u$truth$live))
     save_st()
   })
-  # reopening resumes from state.rds (tree kept) and reuses merged.rds
+  # reopening resumes from the workspace (tree kept) and reuses merged.rds
   testServer(gate_server, {
     session$setInputs(g_dir = paste0(d, "/"), g_load = 1)
     expect_identical(g$st$tree$population, truth_tree()$population)
@@ -102,4 +102,32 @@ test_that("gate_server: N x N warning and correction status; Run lists the files
     expect_match(output$g_counts, "CD4T"); expect_match(output$g_runcomp$html, "Report it in your methods")
     expect_false(grepl("layout", output$g_main$html, ignore.case = TRUE))
   })
+})
+
+
+test_that("gate_server waits for rendered Plotly widgets and saves relayout edits", {
+  sample <- "p/S.fcs"
+  d <- make_unmixed_dir(files = setNames(list(make_events(2000, seed = 1)$x), sample))
+  expect_no_warning(testServer(gate_server, {
+    session$setInputs(g_dir = d, g_load = 1)
+    st <- g$st; st$tree <- truth_tree(); st$geom <- truth_geom(); st$gates <- truth_gates()
+    g$st <- st
+    xa <- st$tree$x[1]; ya <- st$tree$y[1]
+    session$setInputs(g_axx = xa, g_axy = ya)
+    invisible(output$g_biv)
+    mid <- function(src) mean(pmeta[[src]]$xr)
+    edge <- mid("biv")
+    edit <- function(value) jsonlite::toJSON(setNames(list(value), "shapes[0].x0"), auto_unbox = TRUE, digits = NA)
+    session$setInputs(`plotly_relayout-biv` = edit(edge))
+    expect_equal(read_workspace(d)$state$geom$g1$x0, edge)
+
+    g$ed <- list(level = paste("tree", "Live", xa, ya, sep = "|"), rel = sample)
+    session$flushReact()
+    invisible(output$g_mbiv)
+    override <- edge + diff(pmeta[["mbiv"]]$xr) / 10
+    session$setInputs(`plotly_relayout-mbiv` = edit(override))
+    st <- read_workspace(d)$state
+    expect_equal(st$geom_override[[sample]]$g1$x0, override)
+    expect_equal(st$geom$g1$x0, edge)
+  }))
 })

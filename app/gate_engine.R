@@ -20,15 +20,10 @@ plain_data <- function(x) {
   a <- attributes(x); if (length(a) && !all(vapply(a, plain_data, TRUE))) return(FALSE)
   if (t == "list") all(vapply(x, plain_data, TRUE)) else TRUE
 }
-read_rds_data <- function(f) { x <- readRDS(f)
+read_rds_data <- function(f) {
+  if (getRversion() < "4.4.0") stop("R 4.4 or newer is required to read legacy Pear files.")
+  x <- readRDS(f)
   if (!plain_data(x)) stop(basename(f), " holds code or environments, not plain data: not loaded."); x }
-# CSV outputs opened in Excel: a text cell starting = + @ tab CR, or - not followed by a number, is quoted with ' so it
-# shows as text instead of running as a formula (population / marker / file names come from FCS files and users)
-csv_q <- function(v) { i <- grepl("^([=+@\t\r]|-(?![0-9.]))", v, perl = TRUE); v[i] <- paste0("'", v[i]); v }
-csv_cells <- function(d, skip = c("geom", "quad"), header = FALSE) { if (is.null(d)) return(d)   # header: column names too (wide tables: population names)
-  for (k in setdiff(names(d)[vapply(d, is.character, TRUE)], skip)) d[[k]] <- csv_q(d[[k]])
-  if (header) names(d) <- csv_q(names(d))
-  d }
 # per-file cache / label file name: readable stem + 8 hex of the md5 of rel ("A 1.fcs" and "A_1.fcs" differ)
 file_key <- function(rel) vapply(rel, function(r) { f <- tempfile(); on.exit(unlink(f)); writeBin(charToRaw(enc2utf8(r)), f)
   paste0(gsub("[/ ]+", "_", sub("[.]fcs$", "", r)), "_", substr(unname(tools::md5sum(f)), 1, 8)) }, "", USE.NAMES = FALSE)
@@ -67,7 +62,8 @@ label_viability <- function(panel) {   # panel: marker -> channel ("<dye>-A")
 # unmixed files to gate. Unstained = "unstain" in the name ("US" often means unstimulated, a stained well). A well
 # recorded more than once counts once: only its last recording (earlier_recording).
 list_samples <- function(dir) {
-  f <- list.files(dir, "\\.fcs$", recursive = TRUE, full.names = TRUE, ignore.case = TRUE)   # Aurora exports can be .FCS
+  check_unmix_complete(dir)
+  f <- experiment_fcs(dir)
   rel <- substring(f, nchar(dir) + 2)   # plain prefix: () or + in paths are fine
   k <- !grepl("_AutoSpectral_QC|_gating|controls_used", rel) & (dirname(f) != dir | !is_autospectral(dir)) &   # SpectroFlo exports are often flat
        !grepl("Beads|Water|cell control", basename(f), ignore.case = TRUE)
@@ -81,7 +77,7 @@ list_samples <- function(dir) {
 # "<batch>/" (trailing slash) stands for the batch's pooled stained files. Gate positions are layered:
 # study (st$gates, st$geom) <- batch (st$gate_batch[[b]], st$geom_batch[[b]]) <- file (st$overrides, st$geom_override).
 STUDY_FILE <- "study.csv"
-is_study <- function(dir) file.exists(file.path(dir, STUDY_FILE))
+is_study <- function(dir) file.exists(output_path(dir, STUDY_FILE))
 # Batch folders are stored relative to the study folder when inside it or beside it ("../Run 1_AutoSpectral"), so the
 # whole tree can be moved or copied; else absolute. read_study: dir = the folder found (stored path, else a folder of that
 # name in or beside the study folder), stored = as written in study.csv.
@@ -94,19 +90,33 @@ find_batch <- function(stored, study) {
   abs <- grepl("^(/|~)", stored); nm <- basename(stored)
   cand <- c(if (abs) path.expand(stored) else file.path(study, stored), file.path(study, nm), file.path(dirname(study), nm))
   k <- which(dir.exists(cand))[1]; if (is.na(k)) cand[1] else sub("/+$", "", normalizePath(cand[k])) }
-read_study <- function(dir) { b <- read.csv(file.path(dir, STUDY_FILE), colClasses = "character"); b <- b[nzchar(b$batch), c("batch", "dir")]
-  b$stored <- b$dir; b$dir <- vapply(b$stored, find_batch, "", study = dir, USE.NAMES = FALSE); b }
+resolve_study <- function(b, dir) {
+  if (!is.data.frame(b) || !all(c("batch", "dir") %in% names(b))) stop("Invalid study batch list.")
+  b <- b[c("batch", "dir")]
+  if (!is.character(b$batch) || !is.character(b$dir) || anyNA(b) ||
+      any(!nzchar(b$batch) | grepl("/", b$batch, fixed = TRUE) | !nzchar(b$dir)) || anyDuplicated(b$batch))
+    stop("Study batches must have unique names and valid folder paths.")
+  b$stored <- b$dir
+  b$dir <- vapply(b$stored, find_batch, "", study = dir, USE.NAMES = FALSE)
+  b
+}
+read_study <- function(dir) resolve_study(read.csv(output_path(dir, STUDY_FILE), colClasses = "character"), dir)
 write_study <- function(dir, b) {   # b: batch, dir (found folders); rewritten only when it changes
   d <- data.frame(batch = b$batch, dir = vapply(b$dir, function(x) { r <- rel_dir(x, dir); if (is.na(r)) x else r }, "", USE.NAMES = FALSE))
-  f <- file.path(dir, STUDY_FILE); old <- if (file.exists(f)) tryCatch(read.csv(f, colClasses = "character"), error = function(e) NULL)
-  if (!identical(old[c("batch", "dir")], d)) write.csv(d, f, row.names = FALSE); invisible(d) }
-new_study <- function(dir) if (!is_study(dir)) write.csv(data.frame(batch = character(), dir = character()), file.path(dir, STUDY_FILE), row.names = FALSE)
-add_batch <- function(dir, bdir) {   # -> the new batch's name: folder name without "_AutoSpectral", made unique
-  b <- read_study(dir); bdir <- sub("/+$", "", normalizePath(bdir))
+  f <- output_path(dir, STUDY_FILE); old <- if (file.exists(f)) tryCatch(read.csv(f, colClasses = "character"), error = function(e) NULL)
+  if (!identical(old[c("batch", "dir")], d)) atomic_write(f, function(tmp) write.csv(d, tmp, row.names = FALSE)); invisible(d) }
+new_study <- function(dir) if (!is_study(dir)) write_study(dir, data.frame(batch = character(), dir = character()))
+study_with_batch <- function(b, bdir) {
+  bdir <- sub("/+$", "", normalizePath(bdir))
   if (bdir %in% b$dir) stop("That folder is already batch ", b$batch[b$dir == bdir], ".")
   nm <- gsub("[^A-Za-z0-9_.-]+", "_", sub("_AutoSpectral$", "", basename(bdir))); n0 <- nm; k <- 1
   while (nm %in% b$batch) { k <- k + 1; nm <- paste0(n0, "_", k) }
-  write_study(dir, rbind(b[c("batch", "dir")], data.frame(batch = nm, dir = bdir))); nm
+  rbind(b[c("batch", "dir")], data.frame(batch = nm, dir = bdir))
+}
+add_batch <- function(dir, bdir) {
+  b <- study_with_batch(read_study(dir), bdir)
+  write_study(dir, b)
+  tail(b$batch, 1)
 }
 study_samples <- function(b) do.call(rbind, lapply(seq_len(nrow(b)), function(i) {
   s <- list_samples(b$dir[i]); if (nrow(s)) { s$rel <- paste0(b$batch[i], "/", s$rel); s$batch <- b$batch[i] }; s }))
@@ -166,13 +176,17 @@ merge_sample <- function(s, cap = MERGE_CAP, cols = NULL, progress = function(i,
   n <- vapply(s$path, fcs_events, 0); if (!is.null(cached)) n <- pmin(n, 5e4); k <- fair_share(n, cap)
   one <- function(i) { if (is.null(cached)) return(file_events(s$path[i], k[i], cols))
     x <- cached(i); if (!is.null(cols)) x <- x[, intersect(cols, colnames(x)), drop = FALSE]; x[sort(sample(nrow(x), min(k[i], nrow(x)))), , drop = FALSE] }
-  out <- lapply(seq_len(nrow(s)), function(i) { progress(i, nrow(s), s$rel[i]); cbind(one(i), .file = i) })
+  out <- lapply(seq_len(nrow(s)), function(i) {
+    progress(i, nrow(s), s$rel[i])
+    x <- one(i)
+    cbind(x, .file = rep.int(i, nrow(x)))
+  })
   structure(do.call(rbind, out), files = s$rel, cap = cap, total = sum(n), stamp = file_stamp(s$path))
 }
-file_stamp <- function(f) paste(file.size(f), as.numeric(file.mtime(f)))   # changes when a file is written again
+file_stamp <- function(f) paste(normalizePath(f, mustWork = FALSE), file.size(f), as.numeric(file.mtime(f)))   # changes when a file is written again
 # _gating/merged.rds: the concatenated sample stored as 4-byte floats (the precision of the FCS files), half the size
-save_merged <- function(M, f) saveRDS(list(v = writeBin(as.vector(M), raw(), size = 4), dim = dim(M), dimnames = dimnames(M),
-                                           files = attr(M, "files"), cap = attr(M, "cap"), total = attr(M, "total"), stamp = attr(M, "stamp")), f, compress = FALSE)
+save_merged <- function(M, f) atomic_write(f, function(tmp) saveRDS(list(v = writeBin(as.vector(M), raw(), size = 4), dim = dim(M), dimnames = dimnames(M),
+                                           files = attr(M, "files"), cap = attr(M, "cap"), total = attr(M, "total"), stamp = attr(M, "stamp")), tmp, compress = FALSE))
 load_merged <- function(f) {   # NULL if unreadable; a plain matrix from an older version is returned as it is (and rebuilt)
   r <- tryCatch(read_rds_data(f), error = function(e) NULL); if (!is.list(r) || is.null(r$v)) return(r)
   structure(matrix(readBin(r$v, "double", prod(r$dim), size = 4), r$dim[1], r$dim[2], dimnames = r$dimnames),
@@ -210,11 +224,11 @@ file_events <- function(f, n = MERGE_CAP, cols = NULL) {
 
 # 50k-event subsample of one file, cached in <dir>/_gating/sub/ (review grids, per-file editors)
 file_sub <- function(dir, rel, n = 5e4, path = file.path(dir, rel)) {   # path: the FCS file (in a study, inside its batch folder)
-  f <- file.path(dir, "_gating/sub", paste0(file_key(rel), ".rds"))   # older caches (name without the hash) are just rebuilt
+  f <- output_path(dir, "_gating/sub", paste0(file_key(rel), ".rds"))   # older caches (name without the hash) are just rebuilt
   if (file.exists(f) && file.mtime(f) >= file.mtime(path)) { x <- tryCatch(read_rds_data(f), error = function(e) NULL); if (is.matrix(x)) return(x) }   # cached unless the file was unmixed again
   x <- read_raw(path); x <- x[x[, "FSC-A"] < SAT & x[, "SSC-A"] < SAT & x[, "FSC-A"] > 0, , drop = FALSE]
   x <- x[sample(nrow(x), min(n, nrow(x))), , drop = FALSE]
-  dir.create(dirname(f), showWarnings = FALSE); saveRDS(x, f); x
+  output_path(dir, "_gating/sub", directory = TRUE); atomic_write(f, function(tmp) saveRDS(x, tmp)); x
 }
 
 # unstained reference: events right of the debris valley, up to n per unstained file (raw; transformed on use)
@@ -231,7 +245,7 @@ empty_comp <- function(ch) matrix(0, length(ch), length(ch), dimnames = list(ch,
 apply_comp <- function(x, K) { if (is.null(K) || !any(K != 0)) return(x); ch <- rownames(K); x[, ch] <- x[, ch] + x[, ch] %*% K; x }
 comp_of <- function(st) if (!isFALSE(st$comp_on)) st$comp   # NULL = correction switched off
 write_comp <- function(st, dir) { K <- st$comp; dimnames(K) <- list(names(st$panel)[match(rownames(K), st$panel)], names(st$panel)[match(colnames(K), st$panel)])
-  write.csv(K, file.path(dir, "_gating/postcomp.csv")) }   # rows = from (spills), columns = into (corrected)
+  atomic_write(output_path(dir, "_gating/postcomp.csv"), function(tmp) write.csv(K, tmp)) }   # rows = from (spills), columns = into (corrected)
 # edited pairs (a pair = both directions between two channels) and the largest |k|; 0 / 0 when nothing is set
 comp_summary <- function(K) { if (is.null(K) || !length(K)) return(list(pairs = 0L, max = 0))
   nz <- K != 0 | t(K != 0); list(pairs = sum(nz[upper.tri(nz)]), max = max(abs(K))) }
@@ -443,7 +457,7 @@ str_geom <- function(shape, s) { if (is.na(s) || !nzchar(s)) return(NULL); p <- 
 # their rectangles are suggested from density valleys on `x` (merged Live events) by suggest_tree().
 write_template <- function(st, f) {
   t <- st$tree; t$geom <- vapply(seq_len(nrow(t)), function(i) geom_str(t$shape[i], st$geom[[t$gid[i]]]), "")
-  write.csv(t, f, row.names = FALSE, na = "")
+  atomic_write(f, function(tmp) write.csv(t, tmp, row.names = FALSE, na = ""))
 }
 read_template <- function(f, x, st, us = NULL) {
   t <- read.csv(f, stringsAsFactors = FALSE, colClasses = "character", na.strings = character()); t[is.na(t)] <- ""
@@ -531,37 +545,76 @@ ws_value <- function(j) {   # parsed JSON (jsonlite::parse_json) -> R value
 write_workspace <- function(dir, st, study = NULL) {
   st$unstained_raw <- NULL
   b <- if (length(study)) { d <- data.frame(batch = study$batch, dir = vapply(study$dir, function(x) { r <- rel_dir(x, dir); if (is.na(r)) x else r }, "", USE.NAMES = FALSE)); d }
-  hd <- list(format = "Pear workspace", format_version = 1L, pear_version = PEAR_VERSION, saved = format(Sys.time(), "%Y-%m-%d %H:%M:%S %Z"),
+  hd <- list(format = "Pear workspace", format_version = 2L, pear_version = PEAR_VERSION, saved = format(Sys.time(), "%Y-%m-%d %H:%M:%S %Z"),
     about = paste("The gating analysis of the FCS files in this folder (panel, cofactors, gates, gating tree, corrections, figures).",
                   "Pear reopens it from here when the folder is copied or moved. Copy the whole folder to share or archive it."))
   txt <- paste0("{\n", paste0("  ", ws_str(names(hd)), ": ", vapply(hd, function(v) if (is.character(v)) ws_str(v) else as.character(v), ""), ",\n", collapse = ""),
                 if (!is.null(b)) paste0('  "study_batches": ', ws_json(b, "  "), ",\n"), '  "state": ', ws_json(st, "  "), "\n}\n")
-  f <- file.path(dir, WS_FILE); writeBin(charToRaw(enc2utf8(txt)), paste0(f, ".tmp")); file.rename(paste0(f, ".tmp"), f); invisible(f)
+  if (nchar(txt, type = "bytes") > 64 * 1024^2) stop("Workspace exceeds the 64 MiB save limit.")
+  f <- output_path(dir, WS_FILE)
+  previous <- output_path(dir, "Pear workspace.previous.json")
+  current <- if (file.exists(f)) tryCatch(read_workspace(dir), error = identity)
+  if (inherits(current, "pear_workspace_version")) stop(current)
+  if (!is.null(current) && !inherits(current, "error")) {
+    atomic_write(previous, function(tmp) {
+      if (!file.copy(f, tmp)) stop("Could not preserve the previous workspace.")
+    })
+  }
+  atomic_write(f, function(tmp) writeBin(charToRaw(enc2utf8(txt)), tmp))
 }
-read_workspace <- function(dir) {   # -> list(state, study_batches, ...); an error if the file isn't a Pear workspace
-  f <- file.path(dir, WS_FILE); txt <- readChar(f, file.size(f), useBytes = TRUE); Encoding(txt) <- "UTF-8"
+read_workspace <- function(dir, name = WS_FILE) {   # -> list(state, study_batches, ...); an error if the file isn't a Pear workspace
+  f <- output_path(dir, name)
+  bytes <- file.size(f)
+  if (is.na(bytes) || bytes < 1 || bytes > 64 * 1024^2) stop("Invalid workspace size: ", name)
+  txt <- readChar(f, bytes, useBytes = TRUE); Encoding(txt) <- "UTF-8"
   j <- jsonlite::parse_json(txt)
   if (!identical(j[["format"]], "Pear workspace") || !is.list(j[["state"]])) stop(WS_FILE, " is not a Pear workspace.")
-  w <- list(state = ws_value(j[["state"]]), study_batches = ws_value(j[["study_batches"]]), saved = j[["saved"]], pear_version = j[["pear_version"]])
+  if (!isTRUE(j[["format_version"]] %in% 1:2))
+    stop(errorCondition("This workspace format requires a compatible version of Pear.", class = "pear_workspace_version"))
+  w <- list(version = j[["format_version"]], state = ws_value(j[["state"]]), study_batches = ws_value(j[["study_batches"]]), saved = j[["saved"]], pear_version = j[["pear_version"]])
   if (!plain_data(w$state) || !is.list(w$state)) stop(WS_FILE, " does not hold a Pear analysis.")
   w
 }
-# The analysis of folder dir: state.rds, unless it is missing, unreadable or older than Pear workspace.json (st$saved,
-# set on every save). -> list(st = NULL when neither exists, note = why the JSON copy was used)
-load_state <- function(dir) {
-  sf <- file.path(dir, "_gating/state.rds"); wf <- file.path(dir, WS_FILE)
-  rd <- if (file.exists(sf)) tryCatch(read_rds_data(sf), error = function(e) e)
-  ok <- is.list(rd) && !inherits(rd, "error")
-  if (!file.exists(wf)) { if (inherits(rd, "error")) stop(conditionMessage(rd)); return(list(st = if (ok) rd)) }
-  ws <- tryCatch(read_workspace(dir), error = function(e) e)
-  if (inherits(ws, "error")) { if (ok) return(list(st = rd)); stop(WS_FILE, " could not be read: ", conditionMessage(ws)) }
-  if (ok && !isTRUE(ws$state[["saved"]] > (if (is.numeric(rd[["saved"]])) rd[["saved"]] else 0))) return(list(st = rd))
-  list(st = ws$state, note = if (!ok) sprintf("Analysis restored from %s (_gating/state.rds was %s).", WS_FILE, if (is.null(rd)) "missing" else "unreadable"))
+write_workspace_copy <- function(dir, source, st, study = NULL) {
+  if (!dir.exists(dir) || is_link(dir) || length(list.files(dir, all.files = TRUE, no.. = TRUE)))
+    stop("Choose a new, empty folder for the workspace copy.")
+  if (normalizePath(dir) == normalizePath(source)) stop("Choose a different folder for the workspace copy.")
+  if (is.null(study)) {
+    study <- study_with_batch(data.frame(batch = character(), dir = character()), source)
+    st <- prefix_rels(st, study$batch[1])
+  }
+  with_output_lock(dir, ".pear-workspace.lock", function() {
+    if (file.exists(output_path(dir, WS_FILE))) stop("This folder already contains a workspace.")
+    write_workspace(dir, st, study)
+  })
 }
-# a study folder whose study.csv is lost: made again from Pear workspace.json
-restore_study <- function(dir) { if (is_study(dir) || !file.exists(file.path(dir, WS_FILE))) return(invisible(FALSE))
-  b <- tryCatch(read_workspace(dir)$study_batches, error = function(e) NULL); if (!is.data.frame(b) || !nrow(b)) return(invisible(FALSE))
-  write.csv(b[c("batch", "dir")], file.path(dir, STUDY_FILE), row.names = FALSE); invisible(TRUE) }
+# Version 2 JSON is authoritative. Version 1 folders may have a newer legacy state.rds.
+load_state <- function(dir) {
+  wf <- output_path(dir, WS_FILE)
+  previous <- output_path(dir, "Pear workspace.previous.json")
+  read_if_present <- function(path) {
+    if (file.exists(path)) tryCatch(read_workspace(dir, basename(path)), error = identity)
+  }
+  ws <- read_if_present(wf)
+  if (inherits(ws, "pear_workspace_version")) stop(ws)
+  if (isTRUE(ws$version == 2)) return(list(st = ws$state, batches = ws$study_batches, workspace_version = 2L))
+  if (is.null(ws) || inherits(ws, "error")) {
+    backup <- read_if_present(previous)
+    if (is.list(backup) && !inherits(backup, "error"))
+      return(list(st = backup$state, batches = backup$study_batches, workspace_version = backup$version,
+                  note = "Recovered the previous workspace save. Check your latest edits before continuing."))
+  }
+  sf <- output_path(dir, "_gating/state.rds")
+  rd <- if (file.exists(sf)) tryCatch(read_rds_data(sf), error = identity)
+  if (is.list(rd) && !inherits(rd, "error") &&
+      (is.null(ws$state) || !isTRUE(ws$state[["saved"]] > rd[["saved"]])))
+    return(list(st = rd, batches = ws$study_batches,
+                note = if (inherits(ws, "error")) "Recovered legacy state.rds after the workspace could not be read."))
+  if (inherits(ws, "error")) stop(WS_FILE, " could not be read: ", conditionMessage(ws))
+  if (!is.null(ws)) return(list(st = ws$state, batches = ws$study_batches))
+  if (inherits(rd, "error")) stop(conditionMessage(rd))
+  list(st = NULL)
+}
 # yesterday's state (tree of rectangles keyed by population) -> current model
 migrate_state <- function(st) {
   if (is.null(st$tree) || "shape" %in% names(st$tree)) return(st)
@@ -583,8 +636,14 @@ strat_open <- function(st, to, from = to) {   # open strategy `to`; a new one st
 }
 # outputs of the first strategy in _gating (as before strategies existed), of the others in _gating/<name>
 strat_out <- function(dir, st) {
-  d <- file.path(dir, "_gating"); if (!identical(st$strat, names(st$strats)[1])) d <- file.path(d, gsub("[^A-Za-z0-9_-]", "_", st$strat))
-  dir.create(d, showWarnings = FALSE); d }
+  if (identical(st$strat, names(st$strats)[1])) return(output_path(dir, "_gating", directory = TRUE))
+  key <- strategy_file_name(st$strat)
+  if (tolower(key) %in% c("labels", "export", "sub") ||
+      sum(tolower(strategy_file_name(names(st$strats)[-1])) == tolower(key)) != 1L)
+    stop("Rename this strategy to give it a distinct output folder.")
+  output_path(dir, "_gating", key, directory = TRUE)
+}
+strategy_file_name <- function(name) gsub("[^A-Za-z0-9_-]", "_", name)
 # Legacy: suggested rectangles from a structure-only tree (xgate / ygate "+", "-", "" and method per row). A "+"/"-"
 # side is cut at the density valley of that axis on the parent (negative peak located from the unstained); no
 # valley -> unstained 99.5th pct. Populations sharing (parent, axis, method) share the cut, so quadrants line up.
@@ -626,14 +685,29 @@ scatter_steps <- function(x, g, cof) {
 }
 
 run_gating <- function(dir, st, progress = function(i, n, f) NULL, out = file.path(dir, "_gating"), s = list_samples(dir)) {
-  dir.create(file.path(out, "labels"), recursive = TRUE, showWarnings = FALSE)
- panel <- st$panel; t <- st$tree; if (is.null(t)) t <- empty_tree()
+  base <- output_path(dir, "_gating", directory = TRUE)
+  if (!identical(out, file.path(dir, "_gating"))) {
+    if (!startsWith(out, paste0(base, "/"))) stop("Gating output must be inside the experiment.")
+    out <- output_path(base, substring(out, nchar(base) + 2L), directory = TRUE)
+  } else out <- base
+  stage <- private_dir(out, ".pear-gating-")
+  on.exit(unlink(stage, recursive = TRUE))
+  dir.create(file.path(stage, "labels"))
+  panel <- st$panel; t <- st$tree; if (is.null(t)) t <- empty_tree()
   counts <- list(); mfi <- list(); used <- list()
   ref <- st$ref_pop; if (!isTRUE(ref %in% t$population)) ref <- NULL   # % of a reference population (e.g. CD45+), its descendants only
   under_ref <- if (!is.null(ref)) c(ref, descendants(t, ref))
   bd <- st$beads; beads <- !is.null(st$gates$beads) && isTRUE(bd$on) && isTRUE(bd$n > 0) && isTRUE(bd$vol > 0)   # counting beads -> cells per µL
   exp_pops <- intersect(st$export_pops, c("live", t$population)); if (!HAVE_FLOWCORE) exp_pops <- character()
-  exp_dir <- file.path(out, "export"); unlink(exp_dir, recursive = TRUE); exported <- 0L   # a fresh export each run
+  exp_dir <- file.path(stage, "export")
+  exported <- 0L
+  pop_names <- setNames(gsub("[^A-Za-z0-9+_. -]", "_", exp_pops), exp_pops)
+  if (any(tolower(pop_names) %in% c(".", "..")) || anyDuplicated(tolower(pop_names)))
+    stop("Exported populations must have distinct, valid folder names.")
+  export_files <- gsub("/", "_", s$rel)
+  clashes <- duplicated(tolower(export_files)) | duplicated(tolower(export_files), fromLast = TRUE)
+  export_files[clashes] <- paste0(file_key(s$rel[clashes]), ".fcs")
+  if (anyDuplicated(tolower(export_files))) stop("Exported FCS names collide.")
   for (i in seq_len(nrow(s))) {
     progress(i, nrow(s), s$rel[i])
     ff <- if (length(exp_pops) && !s$unstained[i]) read.FCS(s$path[i], transformation = FALSE, truncate_max_range = FALSE)
@@ -661,32 +735,39 @@ run_gating <- function(dir, st, progress = function(i, n, f) NULL, out = file.pa
     counts[[i]] <- cn_i
     for (p in if (!is.null(ff)) intersect(exp_pops, names(pops))) {   # stained files only   # gated events as FCS (values as Pear gated them: with any post-unmixing correction)
       k <- which(pops[[p]]); if (!length(k)) next
-      d <- file.path(exp_dir, gsub("[^A-Za-z0-9+_. -]", "_", p)); dir.create(d, recursive = TRUE, showWarnings = FALSE)
+      d <- file.path(exp_dir, pop_names[[p]]); dir.create(d, recursive = TRUE, showWarnings = FALSE)
       f1 <- ff[k, ]; exprs(f1)[, colnames(x)] <- x[k, , drop = FALSE]
-      nm <- gsub("/", "_", s$rel[i])   # a study's rel starts with its batch: unique across batches
+      nm <- export_files[i]
       write.FCS(f1, file.path(d, nm)); exported <- exported + 1L
     }
     mfi[[i]] <- do.call(rbind, lapply(setdiff(names(pops), c("all", "cells", "singlets")), function(p) if (sum(pops[[p]]) >= 20)
       data.frame(file = s$rel[i], population = p, marker = names(panel), median_raw = apply(x[pops[[p]], panel, drop = FALSE], 2, median))))
-    saveRDS(lapply(pops[-1], which), file.path(out, "labels", paste0(file_key(s$rel[i]), ".rds")))
+    saveRDS(lapply(pops[-1], which), file.path(stage, "labels", paste0(file_key(s$rel[i]), ".rds")))
   }
   bt <- function(d) csv_cells(if (!is.null(d) && any(!is.na(s$batch))) cbind(batch = s$batch[match(d$file, s$rel)], d) else d)   # study: batch column first
   cn <- do.call(rbind, lapply(counts, function(d) { for (k in setdiff(unique(unlist(lapply(counts, names))), names(d))) d[[k]] <- NA; d }))
   rownames(cn) <- NULL
-  f <- function(n) file.path(out, n); fw <- freq_wide(cn)
+  f <- function(n) file.path(stage, n); fw <- freq_wide(cn)
   wide <- function(col, file) { fn <- f(file); write.csv(csv_cells(bt(freq_wide(cn, col)), header = TRUE), fn, row.names = FALSE); fn }
-  write.csv(bt(cn), f("counts.csv"), row.names = FALSE)
+  write.csv(csv_cells(bt(cn), header = TRUE), f("counts.csv"), row.names = FALSE)
   write.csv(csv_cells(bt(fw), header = TRUE), f("frequencies.csv"), row.names = FALSE)   # population names are column headers here
   extra <- c(wide("pct_of_live", "frequencies_of_live.csv"),
-             if (!is.null(ref)) wide(paste0("pct_of_", ref), paste0("frequencies_of_", gsub("[^A-Za-z0-9+_-]", "_", ref), ".csv")),
+             if (!is.null(ref)) wide(paste0("pct_of_", ref), paste0("frequencies_of_", if (tolower(ref) == "live") "reference_live" else gsub("[^A-Za-z0-9+_-]", "_", ref), ".csv")),
              if (beads) wide("cells_per_ul", "cells_per_ul.csv"))
-  for (old in setdiff(list.files(out, "^(frequencies_of_.*|cells_per_ul)\\.csv$", full.names = TRUE), extra)) unlink(old)   # left from an earlier setting
   write.csv(bt(do.call(rbind, mfi)), f("mfi.csv"), row.names = FALSE)
   if (length(used)) write.csv(bt(do.call(rbind, used)), f("gates_used.csv"), row.names = FALSE)
   write.csv(csv_cells(data.frame(marker = names(panel), channel = panel, cofactor = unlist(st$cof[panel]))), f("cofactors.csv"), row.names = FALSE)
-  structure(cn, written = c(f(c("counts.csv", "frequencies.csv")), extra, f("mfi.csv"), if (length(used)) f("gates_used.csv"), f("cofactors.csv"),
-                            if (exported) exp_dir, f("labels")),
-            freq = fw)
+  manifest <- "Pear results.txt"
+  manifest_path <- output_path(out, manifest)
+  previous <- if (file.exists(manifest_path)) readLines(manifest_path, warn = FALSE) else character()
+  managed <- c("counts.csv", "frequencies.csv", "frequencies_of_live.csv", "cells_per_ul.csv",
+               "mfi.csv", "gates_used.csv", "cofactors.csv", "labels", "export", manifest,
+               previous[grepl("^frequencies_of_[A-Za-z0-9+_-]+[.]csv$", previous)])
+  reports <- c(f(c("counts.csv", "frequencies.csv")), extra, f("mfi.csv"),
+               if (length(used)) f("gates_used.csv"), f("cofactors.csv"), if (exported) exp_dir, f("labels"))
+  writeLines(basename(reports), f(manifest))
+  with_output_lock(out, ".pear-results.lock", function() publish_outputs(stage, out, managed))
+  structure(cn, written = file.path(out, basename(reports)), freq = fw)
 }
 # counts (long) -> one row per file, one column per population (every one but "all", in first-seen order): column col
 freq_wide <- function(cn, col = "pct_of_parent") { p <- unique(cn$population[cn$population != "all"]); fl <- unique(cn$file)   # NA: not gated in that file (unstained)
@@ -902,7 +983,7 @@ pair_grid <- function(v, pairs, lab, K = NULL, ncol = 5) {
 # Unmix QC: spread_matrix.csv (+ the complexity index) beside the spectra; -> list(H, ci, pairs) or NULL without spectra
 spread_qc <- function(dir, write = TRUE) { S <- read_spectra(dir); if (is.null(S) || nrow(S) < 2) return(NULL)
   H <- spread_matrix(S); ci <- complexity_index(S)
-  if (write) try(write.csv(round(H, 3), file.path(dir, "_AutoSpectral_QC/spread_matrix.csv")), silent = TRUE)   # read-only folder: shown, not written
+  if (write) try(atomic_write(output_path(dir, "_AutoSpectral_QC/spread_matrix.csv"), function(tmp) write.csv(round(H, 3), tmp)), silent = TRUE)   # read-only folder: shown, not written
   ch <- setNames(paste0(rownames(S), "-A"), rownames(S)); list(H = H, ci = ci, pairs = risky_pairs(S, ch)) }
 spread_plot <- function(H, ci) {   # heat map of the off-diagonal spread, white -> red; numbers in the cells
   n <- nrow(H); D <- H; diag(D) <- NA; top <- max(3, quantile(D, .99, na.rm = TRUE)); cols <- colorRampPalette(c("#ffffff", "#fde3bd", "#f08060", "#b00000"))(100)
@@ -921,6 +1002,8 @@ spectra_cosine <- function(dir, ch) {   # NA for a channel whose fluorophore is 
 
 # ---- headless self-check: Rscript gate_engine.R --------------------------------------------------------------
 if (sys.nframe() == 0) {
+  script <- sub("^--file=", "", grep("^--file=", commandArgs(FALSE), value = TRUE)[1])
+  source(file.path(dirname(script), "storage.R"), encoding = "UTF-8")
   sq <- list(x = c(0, 1, 1, 0), y = c(0, 0, 1, 1))
   stopifnot(identical(pip(c(.5, 1.5, .5), c(.5, .5, -1), sq), c(TRUE, FALSE, FALSE)))
   set.seed(1); v <- c(rnorm(5000, 0, .5), rnorm(5000, 4, .5)); vl <- valley(v); stopifnot(vl > 1, vl < 3)

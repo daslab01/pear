@@ -15,3 +15,8 @@ _comparison/
 # Built app bundles
 *.app/
 dist/
+
+# Workspaces contain local paths and analysis metadata.
+Pear workspace.json
+Pear workspace.previous.json
+.pear-*.lock

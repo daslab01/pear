@@ -232,11 +232,13 @@ save_gain_profile <- function(gp, file, user_setting = NA, gains = NULL) {
   dir.create(dirname(file), recursive = TRUE, showWarnings = FALSE)
   out <- data.frame(detector = names(gp$gain), factor = unname(gp$gain),
                     gain_at_calibration = if (is.null(gains)) NA else unname(gains[names(gp$gain)]))
-  writeLines(c(paste("# gain profile: SpectroFlo library XML -> experiment detector gains"),
-               paste("# user setting:", user_setting), paste("# source:", gp$source),
-               paste("# made:", format(Sys.time(), "%Y-%m-%d %H:%M")),
-               sprintf("# fit: %d dye x detector cells, residual SD %.3f (log)", gp$n_cells, gp$resid_sd)), file)
-  suppressWarnings(utils::write.table(out, file, sep = ",", row.names = FALSE, append = TRUE))
+  atomic_write(file, function(tmp) {
+    writeLines(c(paste("# gain profile: SpectroFlo library XML -> experiment detector gains"),
+                 paste("# user setting:", user_setting), paste("# source:", gp$source),
+                 paste("# made:", format(Sys.time(), "%Y-%m-%d %H:%M")),
+                 sprintf("# fit: %d dye x detector cells, residual SD %.3f (log)", gp$n_cells, gp$resid_sd)), tmp)
+    suppressWarnings(utils::write.table(out, tmp, sep = ",", row.names = FALSE, append = TRUE))
+  })
   invisible(file)
 }
 load_gain_profile <- function(file, gains = NULL) {

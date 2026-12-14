@@ -209,7 +209,10 @@ test_that("an empty FCS file (0 events) is gated without error", {
   r <- tryCatch(run_gating(d, truth_state()), error = function(err) err)
   expect_false(inherits(r, "error"), info = if (inherits(r, "error")) conditionMessage(r))
   if (!inherits(r, "error")) { expect_identical(count_of(r, "p/empty.fcs", "all"), 0L); expect_identical(count_of(r, "p/empty.fcs", "CD4T"), 0L) }
-  s <- list_samples(d); M <- merge_sample(s, cap = 100); expect_identical(nrow(M), 100L)   # concatenation skips it
+  s <- list_samples(d)
+  expect_no_warning(M <- merge_sample(s, cap = 100))
+  expect_identical(nrow(M), 100L)
+  expect_true(all(M[, ".file"] == match("p/S.fcs", s$rel)))
 })
 
 test_that("NaN values written to the FCS file are gated like missing events (run_gating end to end)", {

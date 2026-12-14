@@ -11,31 +11,55 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      - uses: r-lib/actions/setup-r@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: r-lib/actions/setup-r@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05 # v2
         with:
           r-version: "4.5"
           use-public-rspm: true
       - name: Engine tests
         run: |
-          Rscript -e 'p <- c("shiny","DT","plotly","callr","xml2","KernSmooth","MASS","ggplot2","ragg","hexbin","png","jsonlite","testthat","curl","httpuv","BiocManager","codetools"); m <- p[!vapply(p, requireNamespace, TRUE, quietly = TRUE)]; if (length(m)) install.packages(m)'
+          Rscript -e 'p <- c("shiny","DT","plotly","callr","xml2","KernSmooth","MASS","ggplot2","ragg","hexbin","png","jsonlite","filelock","testthat","curl","httpuv","BiocManager","codetools"); m <- p[!vapply(p, requireNamespace, TRUE, quietly = TRUE)]; if (length(m)) install.packages(m)'
           Rscript -e 'if (!requireNamespace("flowCore", quietly = TRUE)) BiocManager::install("flowCore", update = FALSE, ask = FALSE)'
           PEAR_REPORTER=summary Rscript tests/testthat.R
       - name: Build Pear.app
         run: |
-          V="${GITHUB_REF_NAME#v}"
-          sh macos/build_app.sh dist "$V"
-          echo "VERSION=$V" >> "$GITHUB_ENV"
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+(\.[0-9]+)+([.-][A-Za-z0-9][A-Za-z0-9.-]*)?$ ]]; then
+            echo "Unsupported release tag."
+            exit 1
+          fi
+          sh macos/build_app.sh dist "${GITHUB_REF_NAME#v}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: pear-macos
+          path: dist/Pear-*-macOS.zip
+          if-no-files-found: error
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: pear-macos
+          path: dist
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" "dist/Pear-$VERSION-macOS.zip" \
-            --title "Pear $VERSION" --notes-file .github/release_notes.md --verify-tag
+          V="${GITHUB_REF_NAME#v}"
+          gh release create "$GITHUB_REF_NAME" "dist/Pear-$V-macOS.zip" \
+            --title "Pear $V" --notes-file .github/release_notes.md --verify-tag

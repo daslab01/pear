@@ -17,7 +17,7 @@ Spectral flow cytometry for the Cytek Aurora, made by the Das lab (UCL).
 ## Use
 
 - How each step works: [app/README.md](app/README.md)
-- Share or archive an analysis: copy the experiment folder (FCS files + `Pear workspace.json`)
+- Reopen the last workspace from Gate, or choose **Save workspace copy…** to keep an independent analysis in a named folder. Include the referenced FCS folders when sharing or archiving.
 
 ## For developers
 

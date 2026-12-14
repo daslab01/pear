@@ -604,24 +604,40 @@ fig_server <- function(input, output, session) {
   # ---- export: the page as shown, one panel per region (par(fig)); PDF is vector apart from the dots (300 ppi) ----
   fig_export <- function(ext) {
     req(g$st); F <- cur_fig(); if (!length(F$panels)) return(showNotification("The figure is empty.", type = "warning"))
-    s <- fig_size(F); lt <- fig_letters(F); np <- fig_npages(F); f <- file.path(strat_out(g$dir, g$st), paste0(gsub("[^A-Za-z0-9_-]", "_", F$name), ext))
-    tmp <- tempfile("fig")   # PNG pages drawn as <tmp>_p1.png ... then copied: ragg reads the file name as a format (%d = page)
-    if (ext == ".pdf") pdf(dev_file(f), s[1] / 25.4, s[2] / 25.4, pointsize = FIG_PT, useDingbats = FALSE)   # a % in the folder: %%
-    else ragg::agg_png(paste0(tmp, "_p%d.png"), s[1], s[2], units = "mm", res = 600, pointsize = FIG_PT)
-    on.exit(dev.off())
+    s <- fig_size(F); lt <- fig_letters(F); np <- fig_npages(F)
+    out <- strat_out(g$dir, g$st)
+    f <- output_path(out, paste0(gsub("[^A-Za-z0-9_-]", "_", F$name), ext))
+    stage <- private_dir(out, ".pear-figure-")
+    on.exit(unlink(stage, recursive = TRUE))
+    tmp <- file.path(stage, "page")   # PNG pages drawn as <tmp>_p1.png ... then copied: ragg reads the file name as a format (%d = page)
+    if (ext == ".pdf") pdf(dev_file(file.path(stage, basename(f))), s[1] / 25.4, s[2] / 25.4, pointsize = FIG_PT, useDingbats = FALSE)   # a % in the folder: %%
+    else ragg::agg_png(paste0(dev_file(tmp), "_p%d.png"), s[1], s[2], units = "mm", res = 600, pointsize = FIG_PT)
+    device <- dev.cur()
+    on.exit(if (device %in% dev.list()) dev.off(device), add = TRUE)
     withProgress(message = paste("Writing", basename(f)), value = 0, {
       for (pg in seq_len(np)) { par(fig = c(0, 1, 0, 1), mar = rep(0, 4)); plot.new()   # a new page
       for (k in on_page(F, pg)) { p <- fig_clamp(F$panels[[k]], s); incProgress(1 / length(F$panels))
         par(fig = c(p$x / s[1], (p$x + p$w) / s[1], 1 - (p$y + p$h) / s[2], 1 - p$y / s[2]), new = TRUE)
         tryCatch(fig_draw(p, lt[k], as.numeric(F$dot %||% "0.5"), ppi = if (ext == ".pdf") 300),
-                 error = function(e) showNotification(sprintf("Panel %s: %s", lt[k], conditionMessage(e)), type = "error")) } }
+                 error = function(e) stop(sprintf("Panel %s: %s", lt[k], conditionMessage(e)), call. = FALSE)) } }
     })
-    dev.off(); on.exit()
-    if (ext == ".png") { fs <- if (np > 1) sub("[.]png$", sprintf("_p%d.png", seq_len(np)), f) else f   # one PNG per page
-      file.copy(sprintf("%s_p%d.png", tmp, seq_len(np)), fs, overwrite = TRUE); unlink(sprintf("%s_p%d.png", tmp, seq_len(np))); f <- fs[1] }
+    dev.off(device)
+    if (ext == ".png") {
+      fs <- if (np > 1) sub("[.]png$", sprintf("_p%d.png", seq_len(np)), f) else f
+      fs <- vapply(basename(fs), function(name) output_path(out, name), "")
+      for (i in seq_along(fs)) atomic_write(fs[i], function(to) {
+        if (!file.copy(sprintf("%s_p%d.png", tmp, i), to)) stop("Could not save figure page ", i)
+      })
+      f <- fs[1]
+    } else atomic_write(f, function(to) {
+      if (!file.copy(file.path(stage, basename(f)), to)) stop("Could not save PDF.")
+    })
     if (!isTRUE(getOption("pear.no_open"))) system2("/usr/bin/open", shQuote(f), wait = FALSE)   # option: tests, headless
     showNotification(paste("Saved", f), duration = 15)
   }
-  observeEvent(input$fig_pdf, fig_export(".pdf"))
-  observeEvent(input$fig_png, fig_export(".png"))
+  export <- function(ext) tryCatch(fig_export(ext), error = function(e) {
+    if (!inherits(e, "shiny.silent.error")) showNotification(conditionMessage(e), type = "error", duration = NULL)
+  })
+  observeEvent(input$fig_pdf, export(".pdf"))
+  observeEvent(input$fig_png, export(".png"))
 }

@@ -12,13 +12,16 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   LANG: en_US.UTF-8
   LC_ALL: en_US.UTF-8
   R_KEEP_PKG_SOURCE: "no"
   PEAR_REPORTER: summary
   CRAN_DEPS: >-
-    "shiny","DT","plotly","callr","xml2","KernSmooth","MASS","ggplot2","ragg","hexbin","png","jsonlite",
+    "shiny","DT","plotly","callr","xml2","KernSmooth","MASS","ggplot2","ragg","hexbin","png","jsonlite","filelock",
     "testthat","curl","httpuv","remotes","BiocManager","codetools"
   # AutoSpectral's Imports, installed from CRAN binaries first: its DESCRIPTION lists `Remotes: bioc::FlowSOM`, which
   # remotes 2.5.0 rejects ("Unknown remote type: bioc"), so it is then installed with dependencies = FALSE.
@@ -32,13 +35,15 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      - uses: r-lib/actions/setup-r@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: r-lib/actions/setup-r@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05 # v2
         with:
           r-version: "4.5"
           use-public-rspm: true
       - name: Cache R library
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ env.R_LIBS_USER }}
           key: rlib-engine-${{ runner.os }}-${{ hashFiles('.github/workflows/tests.yml') }}
@@ -54,13 +59,15 @@ jobs:
     timeout-minutes: 60
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v7
-      - uses: r-lib/actions/setup-r@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: r-lib/actions/setup-r@f9a764fea8d5c63df6ef9a5c7795bf7deb5d7e05 # v2
         with:
           r-version: "4.5"
           use-public-rspm: true
       - name: Cache R library (incl. AutoSpectral)
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ env.R_LIBS_USER }}
           key: rlib-autospectral-${{ runner.os }}-${{ hashFiles('.github/workflows/tests.yml') }}

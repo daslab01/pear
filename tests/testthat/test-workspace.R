@@ -33,35 +33,79 @@ gate_and_run <- function(d, edit = TRUE) {   # -> list(state as saved, counts)
 }
 strip <- function(st) { st$unstained_raw <- NULL; st$saved <- NULL; st }
 
-test_that("every save writes Pear workspace.json; it holds the state (minus caches), no paths of this machine", {
+test_that("workspace saves state and excludes caches and machine paths", {
   d <- ws_dir(tempfile("ws_")); r <- gate_and_run(d)
-  wf <- file.path(d, WS_FILE); expect_true(file.exists(wf))
-  rds <- readRDS(file.path(d, "_gating/state.rds")); w <- read_workspace(d)
-  expect_identical(w$state, { rds$unstained_raw <- NULL; rds })                         # exact, Inf gate edges included
-  expect_true(is.numeric(rds$saved)); expect_length(w$state$figs, 1); expect_identical(w$state$comp[1, 2], -.01)
+  wf <- file.path(d, WS_FILE)
+  expect_true(file.exists(wf))
+  expect_false(file.exists(file.path(d, "_gating/state.rds")))
+  w <- read_workspace(d)
+  expect_equal(w$version, 2)
+  expect_identical(w$state, { st <- r$st; st$unstained_raw <- NULL; st })
+  expect_true(is.numeric(w$state$saved))
+  expect_length(w$state$figs, 1)
+  expect_identical(w$state$comp[1, 2], -.01)
   txt <- readLines(wf, warn = FALSE)
-  expect_false(any(grepl(dirname(d), txt, fixed = TRUE))); expect_false(any(grepl(path.expand("~"), txt, fixed = TRUE)))
-  expect_identical(jsonlite::fromJSON(wf)$format, "Pear workspace")                        # any JSON reader opens it
+  expect_false(any(grepl(dirname(d), txt, fixed = TRUE)))
+  expect_false(any(grepl(path.expand("~"), txt, fixed = TRUE)))
+  expect_identical(jsonlite::fromJSON(wf)$format, "Pear workspace")
 })
 
-test_that("a missing, corrupt or rejected state.rds is rebuilt from Pear workspace.json; a newer JSON wins", {
-  d <- ws_dir(tempfile("ws_")); r0 <- gate_and_run(d); sf <- file.path(d, "_gating/state.rds")
-  unlink(sf); r1 <- gate_and_run(d, edit = FALSE)
-  expect_identical(strip(r1$st), strip(r0$st)); expect_identical(r1$counts, r0$counts); expect_true(file.exists(sf))   # saved again
-  writeBin(as.raw(1:50), sf); r2 <- gate_and_run(d, edit = FALSE); expect_identical(r2$counts, r0$counts)
-  saveRDS(list(tree = function() 1), sf); r3 <- gate_and_run(d, edit = FALSE); expect_identical(strip(r3$st), strip(r0$st))
-  # JSON newer than state.rds (e.g. a colleague's workspace.json copied in): JSON used
-  st <- readRDS(sf); st$saved <- st$saved - 100; st$tree <- st$tree[1, ]; saveRDS(st, sf)
-  expect_identical(load_state(d)$st$tree, truth_tree()); expect_null(load_state(d)$note)
-  # both broken: an error, not a silent fresh start
-  writeLines("{ not json", file.path(d, WS_FILE)); writeBin(as.raw(1:50), sf); expect_error(load_state(d))
-  unlink(sf); expect_error(load_state(d), "could not be read")
+test_that("workspace recovers a previous save and reads a legacy state", {
+  d <- ws_dir(tempfile("ws_")); r0 <- gate_and_run(d)
+  sf <- file.path(d, "_gating/state.rds"); wf <- file.path(d, WS_FILE)
+  st <- read_workspace(d)$state; previous <- st; st$tree <- st$tree[1, ]
+  write_workspace(d, st)
+  saveRDS(previous, sf)
+  expect_identical(load_state(d)$st$tree, st$tree)
+  writeLines("{ incomplete", wf)
+  recovered <- load_state(d)
+  expect_identical(recovered$st, previous)
+  expect_match(recovered$note, "previous workspace save")
+  unlink(c(wf, file.path(d, "Pear workspace.previous.json")))
+  expect_identical(load_state(d)$st, previous)
+  expect_identical(gate_and_run(d, edit = FALSE)$counts, r0$counts)
+  writeLines("{ incomplete", wf)
+  unlink(sf)
+  expect_error(load_state(d), "could not be read")
+})
+
+test_that("a failed load preserves the open workspace and cannot run on the failed folder", {
+  first <- ws_dir(tempfile("first_"))
+  second <- ws_dir(tempfile("second_"))
+  writeLines("{ incomplete", file.path(second, WS_FILE))
+  testServer(gate_server, {
+    session$setInputs(g_dir = first, g_load = 1)
+    old <- list(g$dir, g$st, g$s, g$M)
+    session$setInputs(g_dir = second, g_load = 2)
+    expect_match(g$msg, "Loading failed")
+    expect_identical(list(g$dir, g$st, g$s, g$M), old)
+    expect_false(file.exists(file.path(second, "_gating/merged.rds")))
+    session$setInputs(g_run = 1)
+    expect_false(file.exists(file.path(second, "_gating/counts.csv")))
+    expect_true(file.exists(file.path(first, "_gating/counts.csv")))
+    session$setInputs(g_resume = 1)
+    expect_identical(g$dir, first)
+  })
+})
+
+test_that("an open session preserves edits saved elsewhere", {
+  d <- ws_dir(tempfile("ws_"))
+  testServer(gate_server, {
+    session$setInputs(g_dir = d, g_load = 1)
+    old <- g$st
+    external <- old; external$ref_pop <- "Other window"
+    write_workspace(d, external)
+    local <- old; local$ref_pop <- "This window"
+    expect_error(save_st(local), class = "shiny.silent.error")
+    expect_identical(read_workspace(d)$state$ref_pop, "Other window")
+    expect_identical(g$st, old)
+  })
 })
 
 test_that("the folder copied to another place still loads with identical gates and counts", {
   d <- ws_dir(tempfile("ws_")); r0 <- gate_and_run(d)
   to <- tempfile("moved_"); dir.create(to); file.copy(d, to, recursive = TRUE); d2 <- normalizePath(file.path(to, basename(d)))
-  unlink(file.path(d2, "_gating/state.rds")); unlink(d, recursive = TRUE)                  # the original is gone; JSON only
+  unlink(d, recursive = TRUE)                  # the original is gone; JSON only
   r1 <- gate_and_run(d2, edit = FALSE)
   expect_identical(strip(r1$st), strip(r0$st)); expect_identical(r1$counts, r0$counts)
   expect_identical(count_of(r1$counts, "p/S1.fcs", "CD4T"), count_of(r0$counts, "p/S1.fcs", "CD4T"))
@@ -98,4 +142,33 @@ test_that("drop_dir: a dropped folder as is, a dropped file -> its folder, junk 
   expect_identical(drop_dir(d), d); expect_identical(drop_dir(paste0(d, "/")), d); expect_identical(drop_dir(f), d)
   expect_null(drop_dir(c(d, d))); expect_null(drop_dir(1)); expect_null(drop_dir("")); expect_null(drop_dir("a\nb")); expect_null(drop_dir(NA_character_))
   expect_identical(drop_dir("/no/such/folder"), "/no/such/folder")                          # typed-in as is; Load reports it
+})
+
+test_that("a named workspace copy has its own analysis and references the same FCS", {
+  root <- tempfile("workspace-copy-"); dir.create(root)
+  d <- ws_dir(root); original <- gate_and_run(d)
+  copy <- file.path(root, "Follow-up analysis"); dir.create(copy)
+  write_workspace_copy(copy, d, original$st)
+  expect_false(length(list.files(copy, "[.]fcs$", recursive = TRUE)) > 0L)
+  expect_identical(read_workspace(copy)$study_batches$dir, paste0("../", basename(d)))
+  testServer(gate_server, {
+    session$setInputs(g_dir = copy, g_load = 1)
+    expect_identical(g$st$tree, original$st$tree)
+    expect_true(all(startsWith(g$s$path, paste0(normalizePath(d), "/"))))
+    st <- g$st; st$ref_pop <- "CD4T"; save_st(st)
+  })
+  expect_identical(read_workspace(copy)$state$ref_pop, "CD4T")
+  expect_false(identical(read_workspace(d)$state$ref_pop, "CD4T"))
+})
+
+test_that("a newer workspace format cannot be replaced with an older save", {
+  d <- tempfile("future-workspace-"); dir.create(d)
+  st <- truth_state()
+  write_workspace(d, st); write_workspace(d, st)
+  f <- file.path(d, WS_FILE)
+  future <- sub('"format_version": 2', '"format_version": 3', readLines(f), fixed = TRUE)
+  writeLines(future, f)
+  expect_error(load_state(d), class = "pear_workspace_version")
+  expect_error(write_workspace(d, st), class = "pear_workspace_version")
+  expect_identical(readLines(f), future)
 })
